@@ -1,24 +1,60 @@
 use super::*;
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn capture_toolbar_keeps_non_recording_actions() -> Result<()> {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let _adapter = crate::platform::offscreen_window()?;
+    let ui = Capture::new()?;
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let log = events.clone();
+    ui.on_done(move |id| log.borrow_mut().push(id));
+    let log = events.clone();
+    ui.on_scroll_request(move || log.borrow_mut().push(7));
+    let log = events.clone();
+    ui.on_record_request(move |audio| log.borrow_mut().push(if audio { 8 } else { 9 }));
+    ui.show()?;
+    let window = ui.window();
+    window.set_size(slint::PhysicalSize::new(640, 360));
+    let drag = |x, y, end_x, end_y| {
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(x, y),
+            button,
+        });
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(end_x, end_y),
+            button,
+        });
+    };
+    // 框选后工具栏贴左。录制期间仍能点击 OCR、长截图和二维码，结束后恢复录制按钮。
+    for supported in [true, false, true] {
+        ui.set_record_supported(supported);
+        ui.invoke_reset();
+        drag(10., 10., 220., 180.);
+        for i in 1..=if supported { 5 } else { 3 } {
+            let x = 20. + 36. * i as f32;
+            drag(x, 206., x, 206.);
+        }
+        ui.invoke_shortcut(4);
+        let expected: &[i32] = if supported {
+            &[5, 7, 8, 9, 6, 1]
+        } else {
+            &[5, 7, 6, 1]
+        };
+        assert_eq!(events.take(), expected);
+    }
+    Ok(())
+}
+
 #[test]
 fn moving_capture_overlay_keeps_guides_and_magnifier_edges() -> Result<()> {
-    use slint::platform::{
-        self, Platform, PlatformError, WindowAdapter, WindowEvent, software_renderer::*,
-    };
-    struct Offscreen(Rc<MinimalSoftwareWindow>);
-    impl Platform for Offscreen {
-        fn create_window_adapter(
-            &self,
-        ) -> std::result::Result<Rc<dyn WindowAdapter>, PlatformError> {
-            Ok(self.0.clone())
-        }
-    }
-    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-    platform::set_platform(Box::new(Offscreen(adapter.clone())))?;
+    use slint::platform::{self, WindowEvent};
+    let adapter = crate::platform::offscreen_window()?;
     let ui = Capture::new()?;
     ui.set_show_guides(true);
     ui.set_show_magnifier(true);
-    ui.set_magnifier_image(image_for_ui(&image::RgbaImage::from_pixel(
+    ui.set_magnifier_image(crate::utils::image_for_ui(&image::RgbaImage::from_pixel(
         15,
         15,
         image::Rgba([255; 4]),

@@ -122,7 +122,8 @@ fn a_child_can_dock_the_group_without_overlapping_the_root() -> Result<()> {
     assert_eq!(map.panels[0], old[0]);
     assert_eq!(map.panels[1], old[1].shifted((-300, 0)));
     assert_eq!(map.panels[2], old[2].shifted((-300, 0)));
-    assert_eq!(map.paths(), [0, 6, 4]);
+    assert_eq!(map.paths, [0, 6, 4]);
+    assert_eq!(map.tiles()[1].5, 6);
     assert!(map.place(2, 0., 1., true));
     assert_eq!(map.panels[1].y, 1);
     Ok(())
@@ -160,7 +161,7 @@ fn nearest_local_screen_wins_even_with_a_cycle() -> Result<()> {
     let d = Desktop::new((100, 80), vec![(0, 0, 100, 80)])?;
     let mut map = Layout::new(&local, &[(&d, &[][..]); 2]);
     assert!(map.place(2, -200., 80., false));
-    assert_eq!(map.paths(), [0, 0, 4, 8]);
+    assert_eq!(map.paths, [0, 0, 4, 8]);
     let old = map.panels.clone();
     // 向左微调会撞上相邻屏幕，不可跳到其它吸附边。
     assert!(!map.place(3, -1., 0., true));
@@ -201,10 +202,17 @@ fn four_peers_share_edges_and_survive_a_middle_disconnect() -> Result<()> {
     );
     assert_eq!(map.tiles().len(), 5);
     map.remove(2);
+    assert_eq!(map.paths, [0, 2, 6, 14]);
     assert_eq!(map.travel(1, (99, 40), (1, 0), false), Some((2, (0, 40))));
     assert_eq!(map.travel(3, (0, 40), (-1, 0), false), Some((2, (99, 40))));
     map.remove(1);
     assert_eq!(map.enter((99, 40), (1, 0)), Some((1, (0, 40))));
+    assert!(map.place(1, 0., 1., true));
+    assert_eq!(map.panels[2].y, 1);
+    map.remove(1);
+    map.remove(1);
+    assert!(map.paths.is_empty());
+    assert!(map.tiles().is_empty());
     Ok(())
 }
 
@@ -212,7 +220,8 @@ fn four_peers_share_edges_and_survive_a_middle_disconnect() -> Result<()> {
 fn all_five_desktops_fit_the_connectivity_check() -> Result<()> {
     let d = Desktop::new((1600, 80), (0..16).map(|i| (100 * i, 0, 100, 80)).collect())?;
     let mut map = Layout::new(&d, &[(&d, &[][..]); 4]);
-    assert_eq!(map.reachable().count_ones(), 80);
+    assert_eq!(map.paths.len(), 80);
+    assert!(map.paths[16..].iter().all(|&path| path != 0));
     let tiles = map.tiles();
     let wire = serde_json::to_vec(&tiles)?;
     assert_eq!(serde_json::from_slice::<Vec<Tile>>(&wire)?, tiles);

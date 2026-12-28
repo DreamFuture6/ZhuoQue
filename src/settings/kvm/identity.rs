@@ -3,11 +3,6 @@ use super::layout::Panel;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{net::Ipv4Addr, sync::LazyLock};
-use windows_sys::Win32::System::SystemInformation::*;
-use winreg::{
-    RegKey,
-    enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY},
-};
 use zeroize::Zeroize;
 
 pub type Key = [u8; 32];
@@ -42,15 +37,18 @@ pub struct Computer {
     pub system: String,
 }
 
+fn valid_label(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= 192
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+}
+
 impl Computer {
     pub fn validate(&self) -> Result<()> {
         for text in [&self.name, &self.system] {
-            if text.trim().is_empty()
-                || text.len() > 192
-                || text.chars().any(|c| {
-                    c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                })
-            {
+            if !valid_label(text) {
                 return Err("设备信息无效".into());
             }
         }
@@ -59,41 +57,7 @@ impl Computer {
 }
 
 pub static LOCAL: LazyLock<Computer> = LazyLock::new(|| {
-    let mut buf = [0; 256];
-    let mut len = buf.len() as u32;
-    let name = if unsafe {
-        GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &mut len)
-    } != 0
-    {
-        String::from_utf16_lossy(&buf[..len as usize])
-    } else {
-        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())
-    };
-    let system = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-            KEY_READ | KEY_WOW64_64KEY,
-        )
-        .and_then(|k| {
-            let product: String = k.get_value("ProductName")?;
-            let build = k
-                .get_value::<String, _>("CurrentBuildNumber")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(0);
-            Ok(
-                if product.starts_with("Windows 10") || product.starts_with("Windows 11") {
-                    if build >= 22000 || product.starts_with("Windows 11") {
-                        "Windows 11".into()
-                    } else {
-                        "Windows 10".into()
-                    }
-                } else {
-                    product
-                },
-            )
-        })
-        .unwrap_or_else(|_| "Windows".into());
+    let (name, system) = crate::platform::computer_info();
     Computer { name, system }
 });
 
@@ -102,9 +66,45 @@ pub struct Device {
     pub key: Key,
     pub sender: bool,
     pub computer: Computer,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alias: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ip: Option<Ipv4Addr>,
     pub layout: Vec<Panel>,
+    #[serde(default = "default_speed")]
+    pub speed: u8,
+    #[serde(default = "default_prevent_sleep")]
+    pub prevent_sleep: bool,
+}
+
+impl Device {
+    pub fn name(&self) -> &str {
+        if self.alias.is_empty() {
+            &self.computer.name
+        } else {
+            &self.alias
+        }
+    }
+}
+
+// 别名只保存在主控端，重新获取对端电脑名时仍然保留。
+pub fn checked_alias<'a>(value: &'a str, original: &str) -> Result<&'a str> {
+    let name = value.trim();
+    if name.is_empty() || name == original {
+        return Ok("");
+    }
+    if !valid_label(name) {
+        return Err("设备名称过长或含有不可显示的字符".into());
+    }
+    Ok(name)
+}
+
+pub const fn default_speed() -> u8 {
+    10
+}
+
+const fn default_prevent_sleep() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,7 +150,7 @@ impl Identity {
     pub fn trusted(&mut self, key: Key, sender: bool, expected: Option<Key>) -> Result<bool> {
         let known = self.device(key, sender).is_some();
         if expected.is_some_and(|selected| selected != key || !known) {
-            return Err("该地址的设备与所选配对记录不符，请核对 IPv4 地址后手动连接".into());
+            return Err("设备不符，请核对 IP 后手动连接".into());
         }
         Ok(known)
     }
@@ -181,8 +181,11 @@ impl Identity {
                 key,
                 sender,
                 computer,
+                alias: String::new(),
                 last_ip,
                 layout: vec![],
+                speed: default_speed(),
+                prevent_sleep: default_prevent_sleep(),
             });
         } else {
             return Err("设备授权已撤销".into());

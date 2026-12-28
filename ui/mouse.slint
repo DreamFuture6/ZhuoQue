@@ -13,22 +13,36 @@ import {
     Switch,
 } from "settings-controls.slint";
 
+export component GestureHint inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    in property <string> caption;
+    in property <length> size;
+    in property <bool> matched;
+
+    width: label.preferred-width + 24px;
+    height: label.preferred-height + 10px;
+    Rectangle {
+        background: Theme.background.with-alpha(0.93);
+        border-radius: 6px;
+        label := Text {
+            text: root.caption;
+            font-size: root.size;
+            color: root.matched ? Theme.accent : Theme.foreground;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export struct GestureIcon {
     name: string,
     path: string,
     markers: string,
 }
 
-export struct GesturePrefs {
-    enabled: bool,
-    arrow: bool,
-    thickness: int,
-    font: int,
-    offset: int,
-    timeout: int,
-    distance: int,
-    sensitivity: int,
-}
+export struct GestureOption { value: int, minimum: int, maximum: int, step: int }
 
 export struct ActionRowData {
     sign: int,
@@ -41,15 +55,17 @@ export struct ActionRowData {
 }
 
 export struct TargetApp { exe: string, caption: string }
-export struct Instruction { op: int, arg: string, extra: string, options: [string], choice: int }
+export struct Instruction { op: int, command: string, arg: string, extra: string, options: [string], choice: int }
 
-component SettingInput inherits LineEdit {
+export component SettingInput inherits LineEdit {
     min-width: 160 * Theme.unit;
     min-height: 32 * Theme.unit;
 }
 
 export global MouseSettings {
-    in property <GesturePrefs> prefs;
+    in property <bool> enabled;
+    in property <bool> arrow;
+    in property <[GestureOption]> options;
     in property <[GestureIcon]> icons;
     in property <[ActionRowData]> actions;
     in property <[string]> groups;
@@ -166,7 +182,7 @@ component MoveButtons inherits HorizontalLayout {
     }
 }
 
-component EditButton inherits ToolButton {
+export component EditButton inherits ToolButton {
     tip: "编辑";
     commands: "M4 16 L16.5 3.5 Q18 2 19.5 3.5 L21 5 Q22 6 20.5 7.5 L8 20 L3 21 Z M14 6 L18 10";
 }
@@ -437,73 +453,32 @@ export component MousePanel inherits VerticalLayout {
         ToggleRow {
             title: "启用鼠标手势";
             hint: "按住右键划动，松开执行，全屏时自动停用";
-            checked: MouseSettings.prefs.enabled;
+            checked: MouseSettings.enabled;
             toggled(n) => { MouseSettings.option(0, n); }
         }
 
         ToggleRow {
             title: "显示轨迹箭头";
             hint: "用圆点标记起点，用箭头标记方向";
-            checked: MouseSettings.prefs.arrow;
+            checked: MouseSettings.arrow;
             toggled(n) => { MouseSettings.option(1, n); }
         }
 
         for item[i] in [
-            {
-                title:"轨迹宽度",
-                hint:"线条粗细（像素）",
-                min:1,
-                max:10,
-                step:1,
-                value:MouseSettings.prefs.thickness
-            },
-            {
-                title:"提示文字大小",
-                hint:"动作名称的字号（像素）",
-                min:8,
-                max:72,
-                step:1,
-                value:MouseSettings.prefs.font
-            },
-            {
-                title:"提示文字位置",
-                hint:"距屏幕底部的距离（像素）",
-                min:0,
-                max:500,
-                step:10,
-                value:MouseSettings.prefs.offset
-            },
-            {
-                title:"停顿超时",
-                hint:"停止移动后取消本次手势（毫秒）",
-                min:500,
-                max:2000,
-                step:100,
-                value:MouseSettings.prefs.timeout
-            },
-            {
-                title:"触发距离",
-                hint:"从按下右键到开始识别的距离（像素）",
-                min:1,
-                max:50,
-                step:1,
-                value:MouseSettings.prefs.distance
-            },
-            {
-                title:"识别灵敏度",
-                hint:"数值越大越容易匹配（%）",
-                min:0,
-                max:100,
-                step:1,
-                value:MouseSettings.prefs.sensitivity
-            }
+            { title: "轨迹宽度", hint: "线条粗细（像素）" },
+            { title: "提示文字大小", hint: "动作名称的字号（像素）" },
+            { title: "提示文字位置", hint: "距屏幕底部的距离（像素）" },
+            { title: "停顿超时", hint: "停止移动后取消本次手势（毫秒）" },
+            { title: "触发距离", hint: "从按下右键到开始识别的距离（像素）" },
+            { title: "识别灵敏度", hint: "数值越大越容易匹配（%）" }
         ]: NumberRow {
+            private property <GestureOption> option: MouseSettings.options[i];
             title: item.title;
             hint: item.hint;
-            minimum: item.min;
-            maximum: item.max;
-            step: item.step;
-            value: item.value;
+            minimum: self.option.minimum;
+            maximum: self.option.maximum;
+            step: self.option.step;
+            value: self.option.value;
             committed(n) => { MouseSettings.option(i + 2, n); }
         }
     }
@@ -725,7 +700,7 @@ component FieldLabel inherits Label {
     height: 24 * Theme.unit;
 }
 
-component EditorDialog inherits Window {
+export component EditorDialog inherits Window {
     default-font-size: Theme.control-font-size;
     icon: @image-url("../assets/icon.png");
     background: Theme.background;
@@ -819,7 +794,7 @@ export component GestureDialog inherits EditorDialog {
         if root.kind == 2: Tabs {
             items: ["向上滚动", "向下滚动", "按下中键"];
             width: 330 * Theme.unit;
-            selected(i) => { root.select-direction(i); }
+            selected(i) => { if i != self.current { root.select-direction(i); } }
             current: root.direction;
         }
     }
@@ -837,7 +812,7 @@ export component GestureDialog inherits EditorDialog {
             width: 156 * Theme.unit;
             items: ["UI", "代码"];
             current: root.raw-mode ? 1 : 0;
-            selected(i) => { root.mode(i == 1); }
+            selected(i) => { if i != self.current { root.mode(i == 1); } }
         }
     }
 
@@ -847,7 +822,7 @@ export component GestureDialog inherits EditorDialog {
         RowList {
             row-spacing: 7 * Theme.unit;
             for step[i] in root.steps: Card {
-                height: (step.op == 5 ? 90 : 52) * Theme.unit;
+                height: (step.command == "Execute" ? 90 : 52) * Theme.unit;
 
                 VerticalLayout {
                     padding: 9 * Theme.unit;
@@ -877,7 +852,7 @@ export component GestureDialog inherits EditorDialog {
                         }
                         if step.options.length == 0: SettingInput {
                             text: step.arg;
-                            placeholder-text: step.op == 0 ? "如 Ctrl+Shift+T" : step.op == 5 ? "程序路径" : step.op == 6 ? "如 https://example.com" : step.op == 7 ? "要输入的文字" : "毫秒";
+                            placeholder-text: step.command == "SendKeys" ? "如 Ctrl+Shift+T" : step.command == "Execute" ? "程序路径" : step.command == "OpenUrl" ? "https://example.com" : step.command == "Text" ? "要输入的文字" : "毫秒";
                             edited(s) => { step.arg = s; root.validate(); }
                         }
                         MoveButtons {
@@ -897,7 +872,7 @@ export component GestureDialog inherits EditorDialog {
                         }
                     }
 
-                    if step.op == 5: HorizontalLayout {
+                    if step.command == "Execute": HorizontalLayout {
                         padding-left: 24 * Theme.unit;
 
                         SettingInput {
@@ -981,7 +956,7 @@ export component GroupDialog inherits EditorDialog {
 
     TextEdit {
         text <=> root.programs;
-        placeholder-text: "每行一个程序名，例如 msedge.exe";
+        placeholder-text: "每行一个程序名，如 msedge.exe";
     }
 
     if root.problem != "": Hint {

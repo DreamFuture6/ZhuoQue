@@ -1,36 +1,17 @@
-//! 不参与配置迁移的本机数据。由当前 Windows 账户加密，并绑定本机安装标识。
+//! 不参与配置迁移的本机数据。由当前账户加密，并绑定本机安装标识。
 use super::kvm::identity::Identity;
-use crate::Result;
+use crate::{
+    Result,
+    platform::protection::{machine, protect},
+};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, path::Path, ptr::null, sync::LazyLock};
-use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(test)]
+use std::fs;
+use std::{io::Write, path::Path};
+use zeroize::Zeroizing;
 
 const FILE: &str = "settings.dat";
 const BOUND: &[u8] = b"ZQ01";
-
-// MachineGuid 只读一次，仅作为 DPAPI 附加熵，不写入文件或参与联网。
-fn machine() -> Result<&'static [u8]> {
-    use winreg::{
-        RegKey,
-        enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_64KEY},
-    };
-    static GUID: LazyLock<Option<String>> = LazyLock::new(|| {
-        RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey_with_flags(
-                r"SOFTWARE\Microsoft\Cryptography",
-                KEY_QUERY_VALUE | KEY_WOW64_64KEY,
-            )
-            .ok()?
-            .get_value::<String, _>("MachineGuid")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    });
-    Ok(GUID
-        .as_deref()
-        .ok_or("无法读取本机 Windows 安装标识")?
-        .as_bytes())
-}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Data {
@@ -42,20 +23,62 @@ pub(super) struct Data {
 }
 
 impl Data {
+    pub(super) fn path() -> Result<std::path::PathBuf> {
+        Ok(std::env::current_exe()?.with_file_name(FILE))
+    }
+
+    pub(super) fn startup() -> Result<Self> {
+        let path = Self::path()?;
+        #[cfg(target_os = "linux")]
+        let data = Self::open_or_migrate(&path, &crate::platform::data_dir()?.join(FILE))?;
+        #[cfg(windows)]
+        let data = Self::open(&path)?;
+        crate::storage::watch(path)?;
+        Ok(data)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_or_migrate(path: &Path, old: &Path) -> Result<Self> {
+        if path.try_exists()? || !old.try_exists()? {
+            return Self::open(path);
+        }
+        // 旧文件校验成功且程序目录写入完成后，才移除旧副本，避免清空数据后重新导入。
+        let data = Self::open(old)?;
+        data.write(path)?;
+        std::fs::remove_file(old)?;
+        Ok(data)
+    }
+
     pub fn load() -> Result<Self> {
-        Self::open(&std::env::current_exe()?.with_file_name(FILE))
+        Self::open(&Self::path()?)
     }
 
     fn open(path: &Path) -> Result<Self> {
-        if path.try_exists()? {
-            let file = fs::read(path)?;
+        let file = match crate::storage::read(path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(file) = file {
             let guid = machine()?;
-            if let Some(blob) = file.strip_prefix(BOUND) {
-                return Ok(serde_json::from_slice(&protect(blob, false, guid)?)?);
+            let bound = file.strip_prefix(BOUND);
+            let (blob, entropy) = match bound {
+                Some(blob) => (blob, guid),
+                None => (file.as_slice(), &[][..]),
+            };
+            let data = protect(blob, false, entropy)
+                .and_then(|plain| Ok(serde_json::from_slice::<Self>(&plain)?))
+                .map_err(|e| {
+                    // 读取密钥等系统错误不代表数据损坏，不能提示删除。
+                    if e.is::<std::io::Error>() {
+                        return e;
+                    }
+                    format!("校验失败。手动删除后需重启并重新配对。\n{}", path.display()).into()
+                })?;
+            // 旧版数据仅在当前账户校验成功后升级，失败时保留原文件。
+            if bound.is_none() {
+                data.write(path)?;
             }
-            // 仅首次升级：原文件必须已通过当前账户的 DPAPI 校验，原子写回后再使用。
-            let data: Self = serde_json::from_slice(&protect(&file, false, &[])?)?;
-            data.write(path)?;
             return Ok(data);
         }
         let mut uuid = [0; 16];
@@ -73,7 +96,7 @@ impl Data {
 
     // 只有主线程提交变更，连接线程只读取身份。
     pub fn save(&self) -> Result<()> {
-        self.write(&std::env::current_exe()?.with_file_name(FILE))
+        self.write(&Self::path()?)
     }
 
     fn write(&self, path: &Path) -> Result<()> {
@@ -81,55 +104,7 @@ impl Data {
         let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无法访问程序目录")?)?;
         temp.write_all(BOUND)?;
         temp.write_all(&protect(&data, true, machine()?)?)?;
-        temp.persist(path)?;
-        Ok(())
-    }
-}
-
-fn protect(bytes: &[u8], seal: bool, entropy: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if bytes.is_empty() {
-        return Err("本机数据文件已损坏".into());
-    }
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len().try_into()?,
-        pbData: bytes.as_ptr().cast_mut(),
-    };
-    let binding = CRYPT_INTEGER_BLOB {
-        cbData: entropy.len().try_into()?,
-        pbData: entropy.as_ptr().cast_mut(),
-    };
-    let extra = if entropy.is_empty() { null() } else { &binding };
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        let ok = if seal {
-            CryptProtectData(
-                &input,
-                null(),
-                extra,
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                std::ptr::null_mut(),
-                extra,
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        };
-        if ok == 0 || out.pbData.is_null() {
-            return Err("本机数据文件与当前电脑或 Windows 账户不匹配，或文件已损坏".into());
-        }
-        let buf = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
-        let result = Zeroizing::new(buf.to_vec());
-        buf.zeroize();
-        LocalFree(out.pbData.cast());
-        Ok(result)
+        crate::storage::persist(temp, path)
     }
 }
 

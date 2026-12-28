@@ -17,22 +17,19 @@ use utils::notify;
 mod annotation;
 mod capture;
 mod drop_zone;
-#[cfg(windows)]
-mod http;
 mod mouse;
 mod ocr;
 mod pin;
+mod platform;
 mod scroll;
-mod scroll_native;
 mod settings;
-#[cfg(windows)]
+mod storage;
+#[cfg(any(windows, target_os = "linux"))]
 mod update;
 mod utils;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(windows, target_os = "linux"))]
 mod record;
-#[cfg(target_os = "windows")]
-mod record_native;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -47,7 +44,7 @@ fn main() -> Result<()> {
 
     // Windows 通知会复用缓存的 WinRT 工厂，主线程在退出时再统一释放。
     #[cfg(target_os = "windows")]
-    let _runtime = utils::WinRt::new(windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED)?;
+    let _runtime = platform::WinRt::ui()?;
 
     #[cfg(windows)]
     if mode.as_deref() == Some("--input-helper".as_ref()) {
@@ -59,19 +56,29 @@ fn main() -> Result<()> {
         notify("ZhuoQue", "程序已在运行，请通过系统托盘访问");
         return Ok(());
     };
+    let files = storage::Guard::new();
+    // 本机数据通过校验后才能创建托盘、窗口和输入监听器。
+    #[cfg(any(windows, target_os = "linux"))]
+    let identity = settings::startup_identity()?;
     let pins = pin::Manager::new()?;
     pins.install_backend()?;
 
     // 注册 Windows 系统通知的应用标识
     #[cfg(target_os = "windows")]
-    if let Err(_e) = init_notification() {
+    if let Err(_e) = platform::init_notification() {
         debug_log!("通知注册失败：{_e}");
     }
 
     let tray = AppTray::new()?;
     pins.bind_callbacks(&tray);
     let capture = settings::themed(Capture::new()?);
-    let settings = settings::init(&tray, &capture, pins.clone())?;
+    let settings = settings::init(
+        &tray,
+        &capture,
+        pins.clone(),
+        #[cfg(any(windows, target_os = "linux"))]
+        identity,
+    )?;
 
     // 等待托盘菜单关闭后再截图。
     let weak = tray.as_weak();
@@ -86,22 +93,36 @@ fn main() -> Result<()> {
     tray.on_exit_request(|| {
         let _ = slint::quit_event_loop();
     });
+    #[cfg(target_os = "linux")]
+    platform::show_tray(&tray)?;
+    #[cfg(not(target_os = "linux"))]
     tray.show()?;
-    #[cfg(windows)]
+    // 部分 Linux 桌面没有 StatusNotifierWatcher，可直接打开配置。
+    #[cfg(target_os = "linux")]
+    if mode.as_deref() == Some("--settings".as_ref()) {
+        tray.invoke_settings_request();
+    }
+    #[cfg(any(windows, target_os = "linux"))]
     slint::Timer::single_shot(std::time::Duration::ZERO, update::init);
 
     let result = slint::run_event_loop_until_quit();
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     settings.stop_input();
     drop(settings);
     drop(tray);
     drop(capture); // 释放截图窗口及其回调，等待仍在运行的录屏任务结束
 
     pins.close_all()?; // 正常退出时把当前贴图依次关闭并保存
+    drop(files);
 
     result?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
+    if settings::clear_on_exit().inspect_err(|e| notify("清除软件数据失败", &e.to_string()))?
+    {
+        return Ok(());
+    }
+    #[cfg(any(windows, target_os = "linux"))]
     {
         drop(_instance_lock);
         if let Err(e) = update::restart() {
@@ -112,64 +133,11 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn init_notification() -> Result<()> {
-    use winreg::{RegKey, RegValue, enums::*};
-
-    // 将内嵌图标释放到程序缓存目录
-    let dir = std::env::current_exe()?
-        .parent()
-        .ok_or("无法获取程序目录")?
-        .join("cache");
-    std::fs::create_dir_all(&dir)?;
-    let icon = dir.join("notification-icon.png");
-    std::fs::write(&icon, include_bytes!("../assets/icon.png"))?;
-
-    // 注册通知应用身份
-    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey(r"Software\Classes\AppUserModelId\ZhuoQue.Desktop")?;
-
-    // 使用 REG_EXPAND_SZ 而不是 REG_SZ
-    for (name, value) in [
-        ("DisplayName", "ZhuoQue".to_string()),
-        ("IconUri", icon.to_string_lossy().into_owned()),
-    ] {
-        key.set_raw_value(
-            name,
-            &RegValue {
-                vtype: REG_EXPAND_SZ,
-                bytes: value
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<u8>>()
-                    .into(),
-            },
-        )?;
-    }
-
-    key.set_value("ShowInSettings", &1u32)?;
-
-    Ok(())
-}
-
 // 确保同一用户只能运行一个 ZhuoQue 实例
 fn single_instance() -> Result<Option<std::fs::File>> {
     use std::fs::{OpenOptions, TryLockError};
-    use std::path::PathBuf;
 
-    #[cfg(target_os = "windows")]
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法获取 LOCALAPPDATA")?)
-        .join("ZhuoQue");
-
-    #[cfg(target_os = "macos")]
-    let dir = PathBuf::from(std::env::var_os("HOME").ok_or("无法获取 HOME")?)
-        .join("Library/Application Support/ZhuoQue");
-
-    #[cfg(target_os = "linux")]
-    let dir =
-        PathBuf::from(std::env::var_os("HOME").ok_or("无法获取 HOME")?).join(".local/share/ZhuoQue");
-
+    let dir = platform::data_dir()?;
     std::fs::create_dir_all(&dir)?;
 
     let file = OpenOptions::new()

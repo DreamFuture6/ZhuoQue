@@ -1,3 +1,4 @@
+use crate::platform::pin as pin_native;
 use crate::utils::{focus_window, image_for_ui, notify, notify_error};
 use crate::{PinnedImage, Result};
 
@@ -56,7 +57,7 @@ type PinWindows = Rc<RefCell<HashMap<WindowId, Weak<Pin>>>>;
 struct RenderHandler(PinWindows);
 
 impl CustomApplicationHandler for RenderHandler {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(windows, target_os = "linux"))]
     fn device_event(
         &mut self,
         _: &winit::event_loop::ActiveEventLoop,
@@ -65,7 +66,9 @@ impl CustomApplicationHandler for RenderHandler {
     ) -> EventResult {
         if let winit::event::DeviceEvent::MouseMotion { delta } = event {
             crate::settings::kvm::motion(delta);
-        } else if let winit::event::DeviceEvent::Key(key) = event
+        }
+        #[cfg(windows)]
+        if let winit::event::DeviceEvent::Key(key) = event
             && key.state == ElementState::Released
         {
             crate::settings::editor_key(key.physical_key);
@@ -81,23 +84,34 @@ impl CustomApplicationHandler for RenderHandler {
         window: Option<&slint::Window>,
         event: &WindowEvent,
     ) -> EventResult {
-        let (WindowEvent::RedrawRequested, Some(window)) = (event, window) else {
+        let (WindowEvent::RedrawRequested | WindowEvent::ScaleFactorChanged { .. }, Some(window)) =
+            (event, window)
+        else {
             return EventResult::Propagate;
         };
 
         let drawn_size = window.size();
 
-        // 实际执行软件绘制及提交
-        // 此调用不会递归进入 CustomApplicationHandler
+        // 先由 Slint 更新缩放比例或提交画面。此调用不会递归进入当前处理器。
         if let Err(_e) = window.dispatch_winit_window_event(event_loop, event) {
-            debug_log!("贴图重绘失败：{_e}");
+            debug_log!("窗口事件处理失败：{_e}");
             return EventResult::PreventDefault;
         }
 
-        // 首次绘制过程中，窗口可能刚登记自己的句柄。
-        let pin = self.0.borrow().get(&id).and_then(Weak::upgrade);
-        if let Some(pin) = pin
-            && let Some(target) = pin.target.get()
+        // 首个窗口事件可能刚在 init_native 中登记了贴图句柄。
+        let Some(pin) = self.0.borrow().get(&id).and_then(Weak::upgrade) else {
+            return EventResult::PreventDefault;
+        };
+        if let WindowEvent::ScaleFactorChanged {
+            inner_size_writer, ..
+        } = event
+        {
+            let size = pin.record.size();
+            let _ = inner_size_writer
+                .clone()
+                .request_inner_size(winit::dpi::PhysicalSize::new(size.width, size.height));
+            sync_pin_size(window);
+        } else if let Some(target) = pin.target.get()
             && (window.size() == target || pin.anchor.get().is_none())
         {
             if drawn_size == window.size() {
@@ -109,9 +123,21 @@ impl CustomApplicationHandler for RenderHandler {
             }
         }
 
-        // 已经完成默认处理，避免重复绘制
+        // 已转发给 Slint，避免再次处理同一事件。
         EventResult::PreventDefault
     }
+}
+
+// 固定物理尺寸跨屏时系统可能不发 Resized。按当前绘图缓冲区重算逻辑尺寸，
+// 即使原生窗口仍在处理缩放请求，也不能用新 DPI 绘制旧布局。
+fn sync_pin_size(window: &slint::Window) {
+    let size = window.size().to_logical(window.scale_factor());
+    if let Err(_e) =
+        window.dispatch_event_with_result(slint::platform::WindowEvent::Resized { size })
+    {
+        debug_log!("贴图布局更新失败：{_e}");
+    }
+    window.request_redraw();
 }
 
 #[derive(Default)]
@@ -202,39 +228,9 @@ impl Manager {
 
     // 必须在创建任何 Slint 窗口前调用
     pub fn install_backend(&self) -> Result<()> {
-        let selector = slint::BackendSelector::new()
-            .backend_name("winit".into())
-            .renderer_name("software".into())
-            .with_winit_custom_application_handler(RenderHandler(self.windows.clone()));
-
-        // winit 创建隐藏窗口时也会注册任务栏按钮，设置窗口及其弹窗在显示后单独启用。
-        #[cfg(windows)]
-        let selector = {
-            use winit::platform::windows::EventLoopBuilderExtWindows;
-            let mut builder =
-                winit::event_loop::EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-            builder.with_any_thread(true);
-            selector.with_winit_event_loop_builder(builder)
-        };
-        #[cfg(windows)]
-        let selector = selector.with_winit_window_attributes_hook(|attrs| {
-            use winit::platform::windows::WindowAttributesExtWindows;
-            attrs.with_skip_taskbar(true)
-        });
-
-        #[cfg(target_os = "linux")]
-        let selector = {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-
-            let mut builder =
-                winit::event_loop::EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-
-            builder.with_x11();
-
-            selector.with_winit_event_loop_builder(builder)
-        };
-
-        selector.select()?;
+        crate::platform::backend()
+            .with_winit_custom_application_handler(RenderHandler(self.windows.clone()))
+            .select()?;
 
         Ok(())
     }
@@ -267,14 +263,16 @@ impl Manager {
         Ok(())
     }
 
+    pub(crate) fn index_path(&self) -> PathBuf {
+        self.dir.join("pins.json")
+    }
+
     fn write_index(&self, closed: &[Record], active: Vec<&Record>) -> Result<()> {
         let mut out = std::io::BufWriter::new(tempfile::NamedTempFile::new_in(&self.dir)?);
         serde_json::to_writer(&mut out, &Index { closed, active })?;
         let temp = out.into_inner()?;
         temp.as_file().sync_all()?;
-        temp.persist(self.dir.join("pins.json"))?;
-
-        Ok(())
+        crate::storage::persist(temp, &self.index_path())
     }
 
     fn save_later(self: &Rc<Self>) {
@@ -297,9 +295,7 @@ impl Manager {
     // 先准备缓存和隐藏窗口，成功后由 capture 调用 show_new
     pub fn prepare(self: &Rc<Self>, image: RgbaImage) -> Result<Rc<Pin>> {
         if image.width().min(image.height()) < 15 {
-            return Err(
-                "固定到屏幕要求原图最短边至少 15px，否则无法同时满足 30px 和 200% 限制".into(),
-            );
+            return Err("贴图宽高均需至少 15 像素".into());
         }
 
         let id = format!(
@@ -417,7 +413,7 @@ impl Manager {
         crate::settings::prompt(
             parent,
             "清理截图记录",
-            "确定清理所有已关闭的贴图记录？当前屏幕上的贴图会保留，关闭后仍可恢复。",
+            "清除已关闭的贴图记录？保留桌面贴图。",
             "清理记录",
             true,
             move || match pins.clear_history() {
@@ -575,18 +571,6 @@ impl Pin {
                     return EventResult::PreventDefault;
                 }
 
-                WindowEvent::ScaleFactorChanged {
-                    inner_size_writer, ..
-                } => {
-                    // 跨不同 DPI 屏幕时保持实际像素尺寸，
-                    // 避免 100% 被系统再放大一次
-                    let size = pin.record.size();
-                    let mut writer = inner_size_writer.clone();
-
-                    let _ = writer
-                        .request_inner_size(winit::dpi::PhysicalSize::new(size.width, size.height));
-                }
-
                 WindowEvent::Resized(_) => {
                     if let Some(anchor) = pin.anchor.get() {
                         window.set_position(anchor);
@@ -689,7 +673,7 @@ impl Pin {
             let ui = self.ui.clone_strong();
             slint::spawn_local(async move {
                 if let Ok(w) = ui.window().winit_window().await {
-                    crate::utils::prepare_tool_window(&w);
+                    crate::platform::prepare_tool_window(&w);
                 } else {
                     notify("显示贴图失败", "无法创建原生窗口");
                     return;
@@ -753,12 +737,12 @@ impl Pin {
                         && Rc::strong_count(&bubble) > 1
                     {
                         #[cfg(windows)]
-                        crate::utils::prepare_tool_window(&w);
+                        crate::platform::prepare_tool_window(&w);
                         let _ = w.set_cursor_hittest(false);
                         // 穿透会启用分层窗口，Windows 需要显式设置透明度才能显示。
                         #[cfg(windows)]
                         let _ = pin_native::set_opacity(&w, 100);
-                        let _ = bubble.show();
+                        let _ = crate::platform::show_tool(&*bubble);
                     }
                 });
             }
@@ -898,346 +882,6 @@ impl Pin {
         // 清空图像，并在活动列表移除后释放整个窗口
         self.ui.set_picture(Image::default());
     }
-}
-
-// 原生窗口接口
-pub(crate) use pin_native::cursor_position;
-mod pin_native {
-    use crate::Result;
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use slint::winit_030::winit::window::Window;
-
-    // ---------- Windows ----------
-
-    #[cfg(target_os = "windows")]
-    pub fn cursor_position() -> Result<slint::WindowPosition> {
-        use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
-        let mut point = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut point) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(slint::PhysicalPosition::new(point.x, point.y).into())
-    }
-
-    #[cfg(windows)]
-    pub fn protect(window: &Window, size: slint::PhysicalSize) {
-        if let Ok(hwnd) = crate::utils::win32_handle(window) {
-            window.set_enabled_buttons(slint::winit_030::winit::window::WindowButtons::CLOSE);
-            protect_hwnd(hwnd.0, size);
-        }
-    }
-
-    #[cfg(windows)]
-    fn protect_hwnd(hwnd: windows_sys::Win32::Foundation::HWND, size: slint::PhysicalSize) {
-        use windows_sys::{
-            Win32::{
-                Foundation::*,
-                UI::{Shell::*, WindowsAndMessaging::*},
-            },
-            core::w,
-        };
-        // 每次主动缩放更新允许的尺寸，外部窗口管理器仍可移动贴图。
-        unsafe extern "system" fn guard(
-            h: HWND,
-            msg: u32,
-            wp: WPARAM,
-            lp: LPARAM,
-            _: usize,
-            size: usize,
-        ) -> LRESULT {
-            let (width, height) = ((size & 65535) as i32, (size >> 16) as i32);
-            unsafe {
-                match msg {
-                    WM_SYSCOMMAND if matches!(wp as u32 & 0xfff0, SC_MAXIMIZE | SC_MINIMIZE) => {
-                        return 0;
-                    }
-                    WM_WINDOWPOSCHANGING => {
-                        let p = &mut *(lp as *mut WINDOWPOS);
-                        if IsIconic(h) != 0
-                            || IsZoomed(h) != 0
-                            || (p.flags & SWP_NOSIZE == 0 && (p.cx, p.cy) != (width, height))
-                        {
-                            p.flags |= SWP_NOMOVE | SWP_NOSIZE;
-                        }
-                    }
-                    WM_SIZE if wp == SIZE_MINIMIZED as usize || wp == SIZE_MAXIMIZED as usize => {
-                        ShowWindowAsync(h, SW_RESTORE);
-                        return 0;
-                    }
-                    // SWP_NOSENDCHANGING 会跳过上面的预检查。
-                    WM_WINDOWPOSCHANGED => {
-                        let p = &*(lp as *const WINDOWPOS);
-                        if p.flags & (SWP_NOSENDCHANGING | SWP_NOSIZE) == SWP_NOSENDCHANGING
-                            && (p.cx, p.cy) != (width, height)
-                        {
-                            SetWindowPos(
-                                h,
-                                std::ptr::null_mut(),
-                                0,
-                                0,
-                                width,
-                                height,
-                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                            return 0;
-                        }
-                    }
-                    WM_NCDESTROY => {
-                        RemovePropW(h, w!("ZhuoQue.Pin"));
-                    }
-                    _ => {}
-                }
-                DefSubclassProc(h, msg, wp, lp)
-            }
-        }
-        unsafe {
-            SetPropW(hwnd, w!("ZhuoQue.Pin"), hwnd);
-            SetWindowSubclass(
-                hwnd,
-                Some(guard),
-                1,
-                size.width as usize | (size.height as usize) << 16,
-            );
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    pub fn set_opacity(window: &Window, percent: i32) -> Result<()> {
-        use windows_sys::Win32::{
-            Foundation::{GetLastError, SetLastError},
-            UI::WindowsAndMessaging::{
-                GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes,
-                SetWindowLongPtrW, WS_EX_LAYERED,
-            },
-        };
-
-        let hwnd = crate::utils::win32_handle(window)?.0;
-        let alpha = ((percent.clamp(10, 100) * 255 + 50) / 100) as u8;
-
-        unsafe {
-            SetLastError(0);
-
-            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as isize;
-
-            if style == 0 && GetLastError() != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-
-            if style & WS_EX_LAYERED as isize == 0 {
-                SetLastError(0);
-
-                if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style | WS_EX_LAYERED as isize) as _) == 0
-                    && GetLastError() != 0
-                {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-            }
-
-            if SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) == 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-        }
-
-        Ok(())
-    }
-
-    // ---------- Linux / X11 ----------
-
-    #[cfg(target_os = "linux")]
-    mod x11 {
-        use super::*;
-
-        use std::cell::RefCell;
-
-        use x11rb::{
-            connection::Connection,
-            protocol::xproto::{AtomEnum, ConnectionExt, PropMode},
-            rust_connection::RustConnection,
-            wrapper::ConnectionExt as _,
-        };
-
-        struct State {
-            connection: RustConnection,
-            opacity_atom: u32,
-        }
-
-        thread_local! {
-            static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-        }
-
-        fn with_connection<T>(f: impl FnOnce(&State) -> Result<T>) -> Result<T> {
-            STATE.with(|cell| {
-                let mut state = cell.borrow_mut();
-
-                if state.is_none() {
-                    let (connection, _) = x11rb::connect(None)?;
-
-                    let opacity_atom = connection
-                        .intern_atom(false, b"_NET_WM_WINDOW_OPACITY")?
-                        .reply()?
-                        .atom;
-
-                    *state = Some(State {
-                        connection,
-                        opacity_atom,
-                    });
-                }
-
-                f(state.as_ref().unwrap())
-            })
-        }
-
-        pub fn cursor_position() -> Result<slint::WindowPosition> {
-            with_connection(|state| {
-                for screen in &state.connection.setup().roots {
-                    let point = state.connection.query_pointer(screen.root)?.reply()?;
-
-                    if point.same_screen {
-                        return Ok(slint::PhysicalPosition::new(
-                            point.root_x.into(),
-                            point.root_y.into(),
-                        )
-                        .into());
-                    }
-                }
-
-                Err("无法读取 X11 鼠标位置".into())
-            })
-        }
-
-        pub fn set_opacity(window: &Window, percent: i32) -> Result<()> {
-            let xid = match window.window_handle()?.as_raw() {
-                RawWindowHandle::Xlib(handle) => u32::try_from(handle.window)?,
-                RawWindowHandle::Xcb(handle) => handle.window.get(),
-                _ => {
-                    return Err(
-                        "当前贴图功能需要 X11；Wayland 不提供任意窗口定位及此透明度接口".into(),
-                    );
-                }
-            };
-
-            with_connection(|state| {
-                let alpha = ((percent.clamp(10, 100) as u64 * u32::MAX as u64 + 50) / 100) as u32;
-
-                state
-                    .connection
-                    .change_property32(
-                        PropMode::REPLACE,
-                        xid,
-                        state.opacity_atom,
-                        AtomEnum::CARDINAL,
-                        &[alpha],
-                    )?
-                    .check()?;
-
-                state.connection.flush()?;
-
-                Ok(())
-            })
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub use x11::{cursor_position, set_opacity};
-
-    #[cfg(target_os = "linux")]
-    pub fn prepare(_: &Window) -> Result<()> {
-        Ok(())
-    }
-
-    // ---------- macOS ----------
-
-    #[cfg(target_os = "macos")]
-    pub fn cursor_position() -> Result<slint::WindowPosition> {
-        use std::ffi::c_void;
-
-        #[repr(C)]
-        struct Point {
-            x: f64,
-            y: f64,
-        }
-
-        #[link(name = "CoreGraphics", kind = "framework")]
-        unsafe extern "C" {
-            fn CGEventCreate(source: *const c_void) -> *const c_void;
-            fn CGEventGetLocation(event: *const c_void) -> Point;
-        }
-
-        #[link(name = "CoreFoundation", kind = "framework")]
-        unsafe extern "C" {
-            fn CFRelease(value: *const c_void);
-        }
-
-        // Quartz 返回逻辑坐标，不能直接当成 Retina 物理像素
-        let point = unsafe {
-            let event = CGEventCreate(std::ptr::null());
-
-            if event.is_null() {
-                return Err("无法读取 macOS 鼠标位置".into());
-            }
-
-            let point = CGEventGetLocation(event);
-            CFRelease(event);
-
-            point
-        };
-
-        Ok(slint::LogicalPosition::new(point.x as f32, point.y as f32).into())
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn prepare(window: &Window) -> Result<()> {
-        let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
-            return Err("贴图没有 AppKit 窗口句柄".into());
-        };
-
-        // 从 Slint 主线程调用，原生窗口在调用期间保持存活
-        let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
-
-        let ns_window = view.window().ok_or("贴图尚未关联 NSWindow")?;
-
-        ns_window.setHasShadow(false);
-
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn set_opacity(window: &Window, percent: i32) -> Result<()> {
-        let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
-            return Err("贴图没有 AppKit 窗口句柄".into());
-        };
-
-        let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
-
-        let ns_window = view.window().ok_or("贴图尚未关联 NSWindow")?;
-
-        ns_window.setAlphaValue(percent.clamp(10, 100) as f64 / 100.0);
-
-        Ok(())
-    }
-
-    // ---------- 其他平台 ----------
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos",)))]
-    pub fn cursor_position() -> Result<slint::WindowPosition> {
-        Err("当前平台未实现贴图鼠标定位".into())
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos",)))]
-    pub fn prepare(_: &Window) -> Result<()> {
-        Err("当前平台未实现贴图窗口".into())
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos",)))]
-    pub fn set_opacity(_: &Window, _: i32) -> Result<()> {
-        Err("当前平台未实现贴图透明度".into())
-    }
-
-    #[cfg(all(windows, test))]
-    #[path = "tests/pin_native.rs"]
-    mod tests;
 }
 
 #[cfg(test)]

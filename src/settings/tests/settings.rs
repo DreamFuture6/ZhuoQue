@@ -12,6 +12,29 @@ fn settings_resize_only_on_scale_changes() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn late_system_theme_preserves_explicit_mode() -> Result<()> {
+    let _adapter = crate::platform::offscreen_window()?;
+    // 自启时先在托盘获知系统偏好，之后才创建设置窗口。
+    system_theme(2);
+    let ui = themed(Settings::new()?);
+    let theme = ui.global::<Theme>();
+    slint::platform::update_timers_and_animations();
+    assert!(theme.get_background().color().red() < 128);
+
+    let mut config = Config::default();
+    for (mode, system, dark) in [(0, 1, false), (0, 2, true), (1, 2, false), (2, 1, true)] {
+        config.mode = mode;
+        config.apply_appearance();
+        system_theme(system);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(theme.get_mode(), i32::from(mode));
+        assert_eq!(theme.get_background().color().red() < 128, dark);
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn only_import_has_its_own_taskbar_entry() {
@@ -40,7 +63,7 @@ fn only_import_has_its_own_taskbar_entry() {
             None
         });
         let style = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-        let excluded = !GetPropW(h, crate::utils::IGNORE_MOUSE).is_null();
+        let excluded = !GetPropW(h, crate::platform::IGNORE_MOUSE).is_null();
         file_dialog(false, || {
             SendMessageW(h, WM_INITDIALOG, 0, 0);
             None
@@ -124,7 +147,7 @@ fn disabled_hotkeys_still_reserve_their_combinations() {
         c.hotkeys[1].sign = input.into();
         assert_eq!(
             c.validate_keys().unwrap_err().to_string(),
-            format!("快捷键「{key}」已用于其他操作，请换一个组合。")
+            format!("快捷键「{key}」重复")
         );
     }
 }
@@ -285,4 +308,26 @@ fn shortcuts_require_one_key_and_are_unique_across_groups() {
     c.shortcuts[0] = "alt+shift+control+KeyK".into();
     c.validate_keys().unwrap();
     assert_eq!(c.shortcuts[0], "Ctrl+Shift+Alt+K");
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn clear_only_settings_after_shutdown() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let json = dir.path().join("settings.json");
+    let dat = dir.path().join("settings.dat");
+    let pins = dir.path().join("pins.json");
+    fs::write(&json, b"config")?;
+    fs::write(&pins, b"keep")?;
+    assert!(clear_files(&json, &dat, || panic!("不应关闭自启")).is_err());
+    assert_eq!(fs::read(&json)?, b"config");
+    fs::write(&dat, b"devices")?;
+    assert!(clear_files(&json, &dat, || Err("自启项无法删除".into())).is_err());
+    assert_eq!(fs::read(&json)?, b"config");
+    assert_eq!(fs::read(&dat)?, b"devices");
+    clear_files(&json, &dat, || Ok(()))?;
+    assert!(!dat.exists() && !json.exists());
+    assert_eq!(fs::read(&pins)?, b"keep");
+    assert_eq!(dir.path().read_dir()?.count(), 1);
+    Ok(())
 }

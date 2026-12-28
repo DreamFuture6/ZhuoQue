@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#00a18a">
+  <link rel="icon" href="icon.png">
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+  <title>使用手册 · 桌雀 ZhuoQue</title>
+  <meta name="description" content="桌雀安装与更新、默认快捷键、截图标注、贴图、OCR、录屏录音、软件 KVM、鼠标手势、配置迁移和问题排查。">
+</head>
+<body id="top">
+<header class="mast">
+  <div class="wrap bar">
+    <a class="brand" href="index.html" aria-label="桌雀首页"><img src="icon.png" width="38" height="38" alt="">桌雀<span>ZhuoQue</span></a>
+    <nav id="nav" aria-label="主导航">
+      <a href="index.html">首页</a>
+      <details class="features-menu">
+        <summary>功能演示<i data-i="down"></i></summary>
+        <div>
+          <a href="index.html#capture"><i data-i="crop"></i>截图标注</a>
+          <a href="index.html#kvm"><i data-i="monitor"></i>软件 KVM</a>
+          <a href="index.html#pin"><i data-i="pin"></i>桌面贴图</a>
+          <a href="index.html#ocr"><i data-i="scan"></i>文字识别</a>
+          <a href="index.html#scroll"><i data-i="scroll"></i>长截图</a>
+          <a href="index.html#record"><i data-i="video"></i>录屏录音</a>
+          <a href="index.html#gesture"><i data-i="mouse"></i>鼠标手势</a>
+          <a href="index.html#hotkey"><i data-i="keyboard"></i>全局快捷键</a>
+        </div>
+      </details>
+      <a href="manual.html" aria-current="page">使用手册</a>
+      <a href="index.html#download">下载中心</a>
+      <a href="https://github.com/DreamFuture6/ZhuoQue/releases" target="_blank" rel="noopener">更新日志</a>
+    </nav>
+    <div class="bar-actions">
+      <a class="github" href="https://github.com/DreamFuture6/ZhuoQue" target="_blank" rel="noopener" aria-label="GitHub 项目仓库"><i data-i="github"></i><span>GitHub</span><i data-i="external"></i></a>
+      <details class="theme">
+        <summary aria-label="切换主题" title="切换主题"><i data-i="monitor"></i></summary>
+        <div>
+          <button data-mode="system"><i data-i="monitor"></i>跟随系统</button>
+          <button data-mode="light"><i data-i="sun"></i>浅色</button>
+          <button data-mode="dark"><i data-i="moon"></i>深色</button>
+        </div>
+      </details>
+    </div>
+    <button class="hamburger" aria-expanded="false" aria-controls="nav" aria-label="展开导航"><i data-i="menu"></i></button>
+  </div>
+</header>
+<main class="wrap guide">
+  <aside>
+    <div class="lookup">
+      <label><i data-i="search"></i><input type="search" placeholder="搜索手册" aria-label="搜索手册"><kbd>/</kbd></label>
+      <button aria-expanded="false" aria-controls="contents">目录<i data-i="down"></i></button>
+    </div>
+    <div id="contents">
+        <a href="#start">首次使用与更新</a>
+        <a href="#shortcuts">快捷键速查</a>
+        <a href="#capture">截图、标注与取色</a>
+        <a href="#pin">固定和找回贴图</a>
+        <a href="#scroll">滚动长截图</a>
+        <a href="#ocr">识别文字和二维码</a>
+        <a href="#record">录屏与录音</a>
+        <a href="#kvm">多台电脑共用键鼠（KVM）</a>
+        <a href="#audio">共享扬声器与麦克风</a>
+        <a href="#clipboard">跨屏拖放与剪贴板同步</a>
+        <a href="#gesture">鼠标手势与屏幕边缘操作</a>
+        <a href="#hotkey">自定义全局快捷键</a>
+        <a href="#zone">用拖拽区整理文件和文字</a>
+        <a href="#options">外观、性能与配置备份</a>
+        <a href="#linux">Linux 下载与运行</a>
+        <a href="#macos">macOS 源码构建</a>
+        <a href="#help">问题排查</a>
+    </div>
+  </aside>
+  <article class="book">
+    <h1>桌雀使用手册</h1>
+    <p class="lead">第一次用桌雀？先跟着下面的步骤截一张图。要查某个功能，按 <kbd>/</kbd> 搜索名称或快捷键。不同版本的功能请查看<a href="https://github.com/DreamFuture6/ZhuoQue/releases">更新日志</a>。</p>
+    <p class="found" role="status" hidden></p>
+      <section id="start">
+        <h2>首次使用与更新</h2>
+        <p>Windows 版下载后就能运行。使用其他系统，请先看 <a href="#linux">Linux 首次运行步骤</a>或 <a href="#macos">macOS 适配说明</a>。</p>
+        <h3>在 Windows 上截第一张图</h3>
+        <ol>
+          <li>从<a href="index.html#download">下载中心</a>获取 <code>ZhuoQue.exe</code>，放到你能写入的文件夹，例如「文档」下的 ZhuoQue 文件夹。桌雀会在这里保存设置。</li>
+          <li>双击运行。看到任务栏右侧的小鸟图标，就可以开始了。找不到图标时，展开托盘里的隐藏图标。</li>
+          <li>按 <kbd>F1</kbd>，按住鼠标左键框选画面，松开后按 <kbd>Ctrl+C</kbd>。打开聊天窗口，按 <kbd>Ctrl+V</kbd> 粘贴截图。</li>
+        </ol>
+        <h3>打开设置和检查更新</h3>
+        <p>右键点击小鸟图标，选择「配置」。在「关于」里检查更新。先保存手头的内容，再点「立即更新」，更新完成后桌雀会重启。手动更新时，先退出桌雀，替换原目录中的程序，保留 <code>settings.json</code> 和 <code>settings.dat</code> 即可沿用本机设置和配对记录。</p>
+        <p>从 v0.4.1 或更早的 Windows 版升级时，请先关闭旧版的开机自启并退出，手动下载 <code>ZhuoQue.exe</code> 放入原目录，再按需重新开启自启。</p>
+      </section>
+      <section id="shortcuts">
+        <h2>快捷键速查</h2>
+        <p>平时用「桌面全局快捷键」唤起功能。按 <kbd>F1</kbd> 进入截图界面后，再用「截图过程中」的按键处理选区。</p>
+        <table>
+          <caption>桌面全局快捷键</caption>
+          <thead><tr><th>按键</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr><td><kbd>F1</kbd></td><td>截图，进入标注、长截图或录屏</td></tr>
+            <tr><td><kbd>Shift+F1</kbd></td><td>查看历史贴图</td></tr>
+            <tr><td><kbd>F2</kbd></td><td>恢复上次关闭的贴图</td></tr>
+            <tr><td><kbd>Shift+F2</kbd></td><td>关闭所有贴图窗口</td></tr>
+            <tr><td><kbd>F3</kbd></td><td>框选区域并识别文字</td></tr>
+            <tr><td><kbd>Shift+F3</kbd></td><td>打开独立录音窗口</td></tr>
+            <tr><td><kbd>F4</kbd></td><td>打开拖拽区，需先启用此功能</td></tr>
+            <tr><td><kbd>Ctrl+Shift+Alt+Q</kbd></td><td>断开 KVM 连接，控制端会断开全部设备</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <caption>截图过程中</caption>
+          <thead><tr><th>按键</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr><td><kbd>Ctrl+C</kbd> / <kbd>Ctrl+S</kbd></td><td>复制截图 / 保存到文件</td></tr>
+            <tr><td>鼠标中键</td><td>把截图固定到屏幕</td></tr>
+            <tr><td><kbd>Ctrl+Z</kbd></td><td>撤销上一次标注</td></tr>
+            <tr><td><kbd>Alt</kbd></td><td>按住减慢指针移动，便于像素对齐</td></tr>
+            <tr><td><kbd>Shift</kbd> / <kbd>C</kbd></td><td>切换 HEX 与 RGB / 复制光标处的颜色值</td></tr>
+            <tr><td><kbd>Ctrl+Enter</kbd></td><td>完成文字标注输入</td></tr>
+            <tr><td><kbd>Esc</kbd></td><td>结束当前文字输入或取消截图</td></tr>
+          </tbody>
+        </table>
+        <h3>修改快捷键</h3>
+        <p>打开「配置 → 快捷键 → 软件快捷键」，点要修改的按键框，再按新的组合键。按 <kbd>Esc</kbd> 或点空白处取消。</p>
+        <p>要用组合键启动程序或执行多条指令，请看<a href="#hotkey">自定义全局快捷键</a>。</p>
+      </section>
+      <section id="capture">
+        <h2>截图、标注与取色</h2>
+        <ol>
+          <li><strong>选范围。</strong>按 <kbd>F1</kbd>，把鼠标移到窗口或按钮上。高亮框正好圈住想截的内容时，单击即可。也可以按住左键自己框选。</li>
+          <li><strong>调大小。</strong>拖动边框移动选区，拖动四角或边缘的小方块调整大小。想重新框选，点「重选区域」。</li>
+          <li><strong>标重点。</strong>点「编辑图片」，用矩形、椭圆、铅笔、箭头、文字或序列号做标记。用马赛克或模糊处理隐私信息，分享前检查遮盖效果。添加水印后记得点「应用水印」。</li>
+          <li><strong>复制或保存。</strong>按 <kbd>Ctrl+C</kbd> 复制，或按 <kbd>Ctrl+S</kbd> 保存为 PNG、无损 WebP、JPG、BMP 或单页 PDF。</li>
+        </ol>
+        <h3>只想复制颜色值</h3>
+        <p>按 <kbd>F1</kbd> 后先别框选。把鼠标移到目标像素上，按 <kbd>Shift</kbd> 切换 HEX 或 RGB，再按 <kbd>C</kbd> 复制颜色值。</p>
+        <p>在「配置 → 截图」里可以调整智能吸附、鼠标辅助线和像素放大镜。Windows 上截取 HDR 画面时，截图和长截图都会进行色彩转换。</p>
+        <a class="text-link" href="index.html#capture">用湖景试试标注和保存<i data-i="arrowright"></i></a>
+      </section>
+      <section id="pin">
+        <h2>固定和找回贴图</h2>
+        <p>需要边看参考图边工作时，按 <kbd>F1</kbd> 框选图片，再按鼠标中键。图片会悬浮在其他窗口上方，按住左键就能拖动。右键点击贴图可以复制或保存。</p>
+        <ul>
+          <li><strong>缩放和透明度。</strong>滚动滚轮缩放，按住 <kbd>Ctrl</kbd> 滚动调整透明度，最低为 10%。同时按住 <kbd>Shift</kbd> 可以微调，每次只变动 1 个百分点。</li>
+          <li><strong>刚关掉的贴图。</strong>按 <kbd>Esc</kbd> 关闭当前贴图，按 <kbd>F2</kbd> 找回。右键菜单中的「销毁」会一并移除记录，无法用 <kbd>F2</kbd> 找回。</li>
+          <li><strong>更早的贴图。</strong>按 <kbd>Shift+F1</kbd> 打开历史贴图，预览、保存或重新贴到桌面。在「配置 → 截图」中可调整记录数量。清理历史时，桌面上还开着的贴图会保留。</li>
+        </ul>
+        <a class="text-link" href="index.html#pin">体验桌面贴图<i data-i="arrowright"></i></a>
+      </section>
+      <section id="scroll">
+        <h2>滚动长截图</h2>
+        <ol>
+          <li>按 <kbd>F1</kbd>，只框住会滚动的内容，避开固定导航栏、悬浮按钮和视频。选区的宽和高都要达到 64 像素，左侧或右侧留出空间看预览。</li>
+          <li>点「长截图」。截网页、聊天记录选「垂直滚动」，截宽表格选「水平滚动」。然后点「开始采集」。</li>
+          <li>回到原窗口慢慢滚动，每次留一部分上一屏的内容，方便桌雀拼接。预览中出现错位时，试着每次少滚一点。</li>
+          <li>点「停止采集」，裁掉两端多余的部分，再复制、保存或贴到桌面。达到尺寸上限时，先保存这一段，再接着截。</li>
+        </ol>
+        <p>如果预览卡顿，在「配置 → 性能 → 长截图」里调低预览刷新率。这只会减少预览画面的刷新次数，采集和拼接照常进行。</p>
+        <a class="text-link" href="index.html#scroll">试试滚动拼接<i data-i="arrowright"></i></a>
+      </section>
+      <section id="ocr">
+        <h2>识别文字和二维码</h2>
+        <h3>从图片或视频里复制文字</h3>
+        <p>按 <kbd>F3</kbd> 框选文字，或在截图工具栏点「文字识别」。首次使用时按提示下载约 30.65 MB 的 OCR 模型。之后可以离线识别，截图留在本机。</p>
+        <img src="ocr-result.png" loading="lazy" width="820" height="472" alt="桌雀文字识别结果，拖选的文字高亮显示">
+        <ul>
+          <li>只要几行文字时，从文字上拖动选字，或从空白处拖出一个框选中多行，再按 <kbd>Ctrl+C</kbd>。</li>
+          <li>想复制全部文字，直接点「复制全部」。点眼睛图标可对照原图，按 <kbd>Esc</kbd> 退出。</li>
+        </ul>
+        <h3>读取二维码</h3>
+        <p>按 <kbd>F1</kbd> 框住完整的二维码，四周留一点空白。点「识别二维码」，成功后内容会自动复制到剪贴板。</p>
+        <h3>在离线电脑上安装模型</h3>
+        <p>在能联网的电脑上获取仓库里的 <a href="https://github.com/DreamFuture6/ZhuoQue/tree/main/assets/ocr">ocr 文件夹</a>，把整个文件夹复制到离线电脑上桌雀程序旁的 <code>assets</code> 文件夹内。</p>
+        <p>检查程序目录下是否有 <code>assets/ocr/small/</code> 和 <code>assets/ocr/dict.txt</code>，字典要保留 LF 换行。重启桌雀后按 <kbd>F3</kbd> 测试。</p>
+      </section>
+      <section id="record">
+        <h2>录屏与录音</h2>
+        <h3>录制一块屏幕并导出 MP4</h3>
+        <ol>
+          <li>按 <kbd>F1</kbd> 框选区域，点击「录制屏幕」。选择帧率，按需勾选「电脑音频」和「麦克风」。</li>
+          <li>开始录制，中途可以暂停和继续。结束后在原选区预览，拖动时间轴两端的手柄，保留想要的片段。</li>
+          <li>拖动播放头检查片段。选好倍速和画质，点保存图标导出 MP4。显示的时长会随倍速变化，裁剪位置保持不变。</li>
+        </ol>
+        <img loading="lazy" width="554" height="99" src="record-preview-toolbar.png" alt="录屏预览时间轴、倍速、画质和导出按钮">
+        <h3>只录声音，导出 M4A</h3>
+        <p>按 <kbd>Shift+F3</kbd> 打开录音窗口。选择电脑声音、麦克风或同时录制两者。确认音量条有变化后开始录音，结束后保存为 M4A 再关闭窗口。</p>
+        <p class="note"><strong>找不到录屏或录音按钮？</strong>两种录制窗口一次只能打开一个。先保存内容并关闭已有的录制或预览窗口，按钮就会重新出现。录制期间仍可截图、长截图、识别文字和二维码。</p>
+      </section>
+      <section id="kvm">
+        <h2>多台电脑共用键鼠（KVM）</h2>
+        <p>软件 KVM 让你用一套键鼠操作多台电脑。插着键盘和鼠标的电脑叫<strong>控制端</strong>，接受操作的电脑叫<strong>被控端</strong>。一台控制端最多同时连接四台被控端，每台电脑仍显示自己的桌面。</p>
+        <h3>连接前，两台电脑都要准备好</h3>
+        <p>让两台电脑接入同一局域网，确保它们在同一网段。Windows 上先在「配置 → 通用」开启「增强权限兼容」。Linux 上用普通账户登录 X11 桌面。然后在两台电脑上都打开「配置 → 其它功能 → 软件 KVM」。</p>
+        <p>Windows 和 Linux 均可担任任一角色。使用图片同步、跨屏拖放、音频传输或防休眠时，建议控制端和被控端都升级至 v0.5.1 或更高版本。</p>
+        <h3>第一次配对</h3>
+        <ol>
+          <li><strong>在被控端</strong>，把「本机角色」设为「被控端」，打开「启动客户端」。记下显示的局域网 IPv4 地址和六位配对密钥。</li>
+          <li><strong>在控制端</strong>，选择「控制端」，输入刚才记下的地址。想立即使用就点「连接」，只想先配对就点「添加」。按提示输入六位密钥。</li>
+          <li><strong>回到被控端</strong>，核对发起请求的电脑，确认是自己信任的设备后再授权。以后可以直接从「已配对设备」里连接。</li>
+        </ol>
+        <p class="note"><strong>只与信任的设备配对</strong>配对授权包括键鼠控制、剪贴板、文件、扬声器和麦克风共享。连接后，控制端可以直接开启音频传输，被控端不会再次弹窗确认。</p>
+        <h3>按桌上的位置排列屏幕</h3>
+        <p>例如，笔记本在主屏右边，就在控制端的「排列显示器」里把它拖到主屏右侧。松手后屏幕边缘会自动贴齐，接在它后面的屏幕会一起移动。要调整控制端自己的屏幕，请先在系统显示设置里修改，再重新连接。</p>
+        <p>把鼠标移过两块屏幕相接的边，键盘输入就会跟过去。穿屏后使用被控端的热键和手势。想调整鼠标速度，选中屏幕，再编辑对应设备的名称和速度倍率（0.1 至 5 倍）。控制频率默认为 500 Hz，断开所有设备后才能调整。</p>
+        <p>「设置被控端」中的「阻止设备休眠」默认开启。两端都支持时，保存后立即同步。连接期间被控端仍可熄屏，关闭选项或断开连接后恢复自动休眠。</p>
+        <h3>暂时无法穿屏时</h3>
+        <p>当前操作的电脑进入全屏时，鼠标会留在这台电脑，退出全屏即可穿屏。截图或识别文字时，先结束框选。Windows 被控端弹出管理员确认窗口时，请到那台电脑上完成确认，再把鼠标移过去。锁屏会断开连接，被控端保持「启动客户端」开启，解锁后自动恢复监听，控制端可以重新连接。</p>
+        <p class="note"><strong>随时断开连接</strong>按 <kbd>Ctrl+Shift+Alt+Q</kbd> 断开连接。在控制端按下会断开所有设备。只要被控端仍开着「启动客户端」，已授权的电脑就能重新连接，还能操作 Windows 管理员窗口。不再使用时，请关闭该开关或删除配对。</p>
+        <a class="text-link" href="index.html#kvm">体验跨屏拖放、剪贴板和音频传输<i data-i="arrowright"></i></a>
+      </section>
+      <section id="audio">
+        <h2>共享扬声器与麦克风</h2>
+        <p><a href="#kvm">连接软件 KVM</a> 后，在控制端设置音频传输。本机的两个按钮在「全部断开」同行左侧，其他设备的按钮在「已配对设备」列表。控制端和被控端都能发送或接收。</p>
+        <h3>用一副耳机听多台电脑的声音</h3>
+        <ol>
+          <li>从全部关闭的状态开始，在每台要发送声音的电脑旁单击扬声器按钮，设为橙色的「入口」。</li>
+          <li>在耳机所在的电脑旁点击两次扬声器按钮，设为绿色的「出口」。声音会自动混合，在这台电脑的默认播放设备上播放。</li>
+          <li>左键继续点击可切换入口和出口，右键关闭。被控端顶部图标使用相同配色，灰色表示未使用。</li>
+        </ol>
+        <h3>让会议应用使用另一台电脑的麦克风</h3>
+        <p>用麦克风按钮将采集声音的电脑设为入口，开会的电脑设为出口。麦克风只提供给应用作输入，不会直接外放。扬声器与麦克风分别设置，每路支持多个入口和一个出口，更换出口会取消原出口。</p>
+        <ul>
+          <li><strong>Windows</strong> 只有接收麦克风的电脑需要安装 <a href="https://vb-audio.com/Cable/">VB-CABLE</a>。在系统中启用 <code>CABLE Input</code>，在会议应用中选择 <code>CABLE Output</code>。</li>
+          <li><strong>Linux</strong> 音频传输通过 <code>libpulse.so.0</code> 使用 PulseAudio 或 PipeWire 的 PulseAudio 兼容服务。开始接收后，在应用中选择临时创建的 <code>ZhuoQue_KVM_Mic</code>。</li>
+        </ul>
+        <p>出现「音频不可用」时，先检查各端版本，再按<a href="#clipboard">剪贴板排查步骤</a>检查网络。若图标已亮但没有声音，检查同一路是否已选齐入口和出口。</p>
+      </section>
+      <section id="clipboard">
+        <h2>跨屏拖放与剪贴板同步</h2>
+        <h3>跨屏拖动文件</h3>
+        <p>按住鼠标左键，将文件或文件夹拖过相邻屏幕的公共边。在目标文件夹或支持拖放上传的区域松开左键，按 <kbd>Esc</kbd> 可取消。跨设备拖放保留源文件，不改变剪贴板内容。整组文件的总大小受「剪贴板同步上限」限制。需要真实路径的应用会用到临时副本，上传结束前请保持连接。</p>
+        <h3>把一台电脑上的内容粘贴到另一台</h3>
+        <ol>
+          <li>先<a href="#kvm">连接 KVM</a>，再复制文字、富文本、图片、本地文件或文件夹。截图、长截图和文字识别窗口里的复制按钮也能用。</li>
+          <li>把鼠标移到另一台电脑上，按 <kbd>Ctrl+V</kbd> 粘贴。传文件时，先在文件管理器里打开目标文件夹。</li>
+          <li>等粘贴完成再断开连接、复制其他内容或修改源文件。桌雀在复制时只发送清单，粘贴时才读取内容。</li>
+        </ol>
+        <h3>键鼠正常，但粘贴失败</h3>
+        <ul>
+          <li><strong>先复制一小段文字。</strong>如果也粘贴不了，检查防火墙是否允许桌雀在受信任的局域网内通信。键鼠连接使用 TCP 39421 端口，剪贴板、拖放和音频共用另一条动态端口连接。</li>
+          <li><strong>只有图片或文件失败。</strong>检查各台电脑上的桌雀版本是否支持这种格式。两台被控端之间的内容要经过控制端转发。Linux 使用 CLIPBOARD，单项文本或图片格式上限为 64 MiB。</li>
+          <li><strong>只有大文件失败。</strong>一次复制的总大小默认不能超过 1024 MB。断开所有设备后，可以在控制端把「剪贴板同步上限」调到 16 至 10240 MB 之间。</li>
+          <li><strong>读取文件失败。</strong>确认源电脑仍在线、源文件未更改且可以读取。检查接收端的可用空间，重新复制后再粘贴。Linux 会按需写入临时目录，更换剪贴板或断开连接后清理。</li>
+        </ul>
+        <p>一次最多复制 16,384 个文件和文件夹，清单最多 4 MiB。复制内容包含网络共享路径或符号链接时，整次复制都不会同步。标记为禁止监视的内容也不会共享。</p>
+      </section>
+      <section id="gesture">
+        <h2>鼠标手势与屏幕边缘操作</h2>
+        <h3>用右键画手势</h3>
+        <p>在「配置 → 全局鼠标 → 手势设置」里开启「启用鼠标手势」。以浏览器为例，按住右键向左划一下再松开，就能回到上一页。全屏时手势会自动停用。容易误触时，可以调大触发距离。</p>
+        <table>
+          <caption>常用默认手势</caption>
+          <thead><tr><th>轨迹</th><th>动作</th></tr></thead>
+          <tbody>
+            <tr><td>↑ / ↓</td><td>复制 / 粘贴</td></tr><tr><td>← / →</td><td>后退 / 前进</td></tr>
+            <tr><td>↑ 再 ↓ / ↓ 再 ↑</td><td>转到顶部 / 转到底部</td></tr>
+            <tr><td>↗ / ↙</td><td>最大化或还原 / 最小化</td></tr>
+            <tr><td>画出 C、O、S、M</td><td>计算器、文字识别、保存、打开配置界面</td></tr>
+          </tbody>
+        </table>
+        <p>升级后如果没有 <kbd>M</kbd> 手势，可在「通用动作」中添加，选择「应用操作 → 打开配置」，无需重置已有手势。</p>
+        <h3>让手势只在指定窗口生效</h3>
+        <p>在「通用动作」里修改常用手势。可在「应用操作」中选择「录音」，或在「电脑系统」中选择「打开资源管理器」。想让同一个手势在不同软件中执行不同操作，可以按程序创建动作分组。</p>
+        <p>要跳过某个软件，在「排除程序」中填入程序名。只排除某类窗口时，填写 <code>程序.exe|标题关键词</code>，只按标题匹配则填 <code>|关键词</code>。</p>
+        <h3>在屏幕边缘调节音量或亮度</h3>
+        <p>在「配置 → 其它功能 → 边缘滚动」里可以设置滚轮调节音量或亮度。亮度只调整鼠标所在的屏幕。Windows 内置屏调节背光，外接 HDR 屏优先调节 SDR 内容亮度，失败后再尝试系统亮度接口。普通外接屏需要启用 DDC/CI。</p>
+      </section>
+      <section id="hotkey">
+        <h2>自定义全局快捷键</h2>
+        <p>在非全屏状态下，可以用一组按键启动程序、打开网址、管理窗口或执行多条指令。例如，给打开文件管理器设置一个全局热键。</p>
+        <ol>
+          <li>进入「配置 → 快捷键 → 全局热键」，点击「添加热键」。</li>
+          <li>点「点击录入热键」，按下未被占用的组合键，例如 <kbd>Ctrl+Alt+J</kbd>，再填写动作名称。</li>
+          <li>选择「电脑系统 → 打开资源管理器」并保存。Linux 会通过 <code>xdg-open</code> 打开主目录。</li>
+        </ol>
+        <p>点「添加指令」可以串联多个操作。需要给程序留出响应时间时，在两步之间插入「等待毫秒」。如果提示按键被占用，请检查<a href="#shortcuts">软件快捷键</a>和其他常驻软件。已停用的自定义热键仍会保留组合键，需要修改或删除重复项。</p>
+        <a class="text-link" href="index.html#hotkey">试试给同一组按键绑定不同动作<i data-i="arrowright"></i></a>
+      </section>
+      <section id="zone">
+        <h2>用拖拽区整理文件和文字</h2>
+        <ol>
+          <li>在「配置 → 其它功能 → 拖拽区」打开「启用拖拽区」，按 <kbd>F4</kbd> 唤起窗口。</li>
+          <li>把分散在不同窗口里的文件或文字拖进来。开启「快速唤起」后，拖动文件时来回快速晃动鼠标也能打开拖拽区。</li>
+          <li>给文件分组、调整顺序或编辑文字，再把整理好的内容拖到目标应用。</li>
+        </ol>
+        <p>把条目拖到移除区就能移除，长按可清空全部，原文件会保留。退出桌雀时暂存内容也会清空，重要文字请先另存。</p>
+      </section>
+      <section id="options">
+        <h2>外观、性能与配置备份</h2>
+        <h3>调整外观和资源占用</h3>
+        <ul>
+          <li><strong>界面太大或太小。</strong>到「配置 → 通用」调整界面大小。这里也可以选浅色、深色或跟随系统，并更改主题色。界面缩放不影响截图分辨率。</li>
+          <li><strong>长截图卡顿。</strong>到「配置 → 性能 → 长截图」调低预览刷新率，或调小最大尺寸，把超长网页分段保存。</li>
+          <li><strong>减少后台内存占用。</strong>到「配置 → 性能 → OCR」把「OCR 模型自动卸载」设为「立即」或「空闲 1 分钟」。这会释放内存，下次识别时需要重新加载模型。</li>
+          <li><strong>连续识别多张图片。</strong>选择「空闲 5 分钟」或关闭自动卸载，减少重复加载。修改 OCR 推理线程数后要重启桌雀。</li>
+        </ul>
+        <p>编辑数值后按 <kbd>Enter</kbd> 即可校验并结束输入。校验通过后应用新值，否则恢复显示当前设置值。</p>
+        <h3>备份设置或迁移到另一台电脑</h3>
+        <ol>
+          <li>打开「配置 → 导出 / 导入」，勾选要带走的软件快捷键、全局鼠标、全局热键或软件配置，导出为 JSON 文件。</li>
+          <li>在目标电脑上打开同一页面，导入这个文件，只勾选要替换的类别。设备身份和 KVM 配对不会随配置迁移，换电脑后请重新配对。</li>
+        </ol>
+        <p>设置保存在 <code>settings.json</code>，历史贴图保存在 <code>cache/</code>。Windows 和 Linux 的 <code>settings.dat</code> 均绑定本机和当前账户，请勿复制到其他电脑。运行期间桌雀会保护配置和贴图索引文件，手动恢复备份前请先退出桌雀。</p>
+        <p class="note"><strong>清除软件数据前先备份</strong>在「导出 / 导入」中确认清除后，桌雀会关闭开机自启并退出，删除设置、设备身份、配对和屏幕布局。历史贴图、OCR 模型和已导出的文件会保留。</p>
+      </section>
+      <section id="linux">
+        <h2>Linux 下载与运行</h2>
+        <p>请用普通账户登录 X11 桌面。Wayland 会话下无法使用软件 KVM。</p>
+        <p><a class="linux-download" href="https://github.com/DreamFuture6/ZhuoQue/releases/download/v0.5.1/ZhuoQue">下载 Linux 版</a>，将无后缀的 <code>ZhuoQue</code> 放到当前用户可写的独立目录，方便保存设置和自动更新。在该目录打开终端，授予执行权限并打开配置。</p>
+        <pre><code>chmod u+x ./ZhuoQue
+./ZhuoQue --settings</code></pre>
+        <p>以后运行 <code>./ZhuoQue</code> 即可启动到托盘。没有托盘的桌面可继续使用 <code>--settings</code>。检查更新和下载 OCR 模型需要 curl。离线识别时，将仓库里的 <code>assets/ocr</code> 复制到程序旁的 <code>assets/</code> 下。</p>
+        <h3>从源码构建（可选）</h3>
+        <p>以下以 Ubuntu 24.04 为例。先安装 Rust 稳定版和 Git。</p>
+        <pre><code>sudo apt install build-essential pkg-config clang libclang-dev libpipewire-0.3-dev libpulse-dev libgbm-dev libxcb-randr0-dev libxrandr-dev libx11-dev libxkbcommon-dev libfontconfig1-dev libwayland-dev libdbus-1-dev
+git clone https://github.com/DreamFuture6/ZhuoQue.git
+cd ZhuoQue
+cargo build --release --locked
+./target/release/ZhuoQue --settings</code></pre>
+        <h3>使用录制和亮度调节</h3>
+        <p>录制和导出需要 FFmpeg 和 ffprobe，预览需要 mpv。录音还需要 PulseAudio 或 PipeWire 的 PulseAudio 兼容服务。X11 会把盖在选区上的窗口一起录进去，请把工具栏移到选区外。调节外接屏亮度可安装 ddcutil。</p>
+        <pre><code>sudo apt install curl ffmpeg mpv</code></pre>
+      </section>
+      <section id="macos">
+        <h2>macOS 源码构建</h2>
+        <p class="note"><strong>暂未在 macOS 上测试</strong>目前没有可直接下载的预编译程序。以下步骤供开发者尝试，编译或运行时可能需要自行调试、修改源码。</p>
+        <h3>获取源码并检查编译错误</h3>
+        <p>准备好 Git、Rust 稳定版和 Xcode 命令行工具。在终端中获取<a href="https://github.com/DreamFuture6/ZhuoQue">项目源码</a>，然后检查代码。</p>
+        <pre><code>git clone https://github.com/DreamFuture6/ZhuoQue.git
+cd ZhuoQue
+cargo check --locked</code></pre>
+        <h3>编译并调试</h3>
+        <p>检查通过后，在同一目录运行以下命令。Cargo 会先编译调试版，再尝试启动桌雀。</p>
+        <pre><code>cargo run --locked</code></pre>
+        <p>如果编译失败，先查看终端中第一条错误。与系统接口有关的问题，可以从 <code>src/platform/macos/</code> 开始排查。修改后重新运行上述命令。能启动也不代表所有功能都可用。</p>
+      </section>
+      <section id="help">
+        <h2>问题排查</h2>
+        <h3>按 F1 或 F3 没有响应</h3>
+        <p>先确认托盘里有桌雀图标。笔记本键盘可以试试同时按住 <kbd>Fn</kbd>。仍然无效时，在「配置 → 快捷键」检查冲突，或<a href="#shortcuts">换一组快捷键</a>。穿屏后请检查被控端的设置。</p>
+        <h3>控制端无法连接</h3>
+        <p>先唤醒并解锁两台电脑，确认它们在同一网段。检查被控端是否打开「启动客户端」，再核对它现在显示的 IPv4 地址。地址变了就用新地址手动连接。只有粘贴失败时，请查看<a href="#clipboard">剪贴板排查步骤</a>。</p>
+        <h3>OCR 无法使用</h3>
+        <p>到「配置 → 性能 → OCR」检查模型是否已安装，确认程序目录可写。下载不完整时，可以删除模型后重新下载，或<a href="#ocr">离线安装模型</a>。</p>
+        <h3>仍然无法解决</h3>
+        <p>到 <a href="https://github.com/DreamFuture6/ZhuoQue/issues">GitHub 反馈问题</a>，写明桌雀版本、操作系统、操作步骤和错误提示。附截图前请先遮挡配对密钥和个人信息。</p>
+      </section>
+  </article>
+</main>
+<footer>
+  <div class="wrap"><a class="brand" href="index.html"><img src="icon.png" alt="" width="28" height="28">桌雀<span>ZhuoQue</span></a>
+    <a href="https://github.com/DreamFuture6/ZhuoQue/issues" target="_blank" rel="noopener">反馈问题</a>
+    <a href="https://github.com/DreamFuture6/ZhuoQue/releases" target="_blank" rel="noopener">更新日志</a>
+    <a href="https://github.com/DreamFuture6/ZhuoQue/blob/main/LICENSE" target="_blank" rel="noopener">GPL-3.0</a>
+    <a href="#top" aria-label="回到顶部"><i data-i="up"></i></a>
+  </div>
+</footer>
+</body>
+</html>

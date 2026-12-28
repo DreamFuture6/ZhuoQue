@@ -1,18 +1,28 @@
 //! KVM 保持独立于可导入导出的设置。穿屏和返回统一切换键鼠归属。
+mod audio;
 mod clipboard;
 pub(super) mod identity;
 mod input;
 mod layout;
 mod link;
+#[cfg(target_os = "linux")]
+#[path = "../platform/linux/kvm.rs"]
+mod linux;
 
 use super::{Manager, OWNER, data::Data};
-use crate::{Kvm, KvmBar, KvmDevice, KvmEdge, Result, Settings, mouse::native, utils};
-use identity::{Code, Computer, Identity, Key, LOCAL, RATES};
+#[cfg(windows)]
+use crate::KvmEdge;
+use crate::{Kvm, KvmBar, KvmDevice, Result, Settings, mouse::native, platform, utils};
+pub(super) use audio::Endpoint;
+use clipboard::drag;
+use identity::{Code, Identity, Key, LOCAL, RATES};
 use layout::{Layout, Point};
 use link::{Link, Notice, Target};
+#[cfg(windows)]
+use slint::winit_030::EventResult;
 use slint::{
     ComponentHandle, PhysicalPosition, Timer, TimerMode,
-    winit_030::{EventResult, WinitWindowAccessor, winit},
+    winit_030::{WinitWindowAccessor, winit},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -23,15 +33,19 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::EqualRect,
-    UI::{Shell::IsUserAnAdmin, WindowsAndMessaging::*},
+    UI::{
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture},
+        Shell::IsUserAnAdmin,
+        WindowsAndMessaging::*,
+    },
 };
-use winit::{
-    event::{MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::DeviceEvents,
-};
+#[cfg(windows)]
+use winit::event::{MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::DeviceEvents;
 
 const MAX_RECEIVERS: usize = 4;
 const TICK: Duration = Duration::from_millis(25);
@@ -47,6 +61,7 @@ enum Packet {
     Screen(u16, u16, u16, u16),
     Ready(u16, u16),
     Start,
+    PreventSleep(bool),
     Ping(u8),
     Hold,
     Enter,
@@ -60,6 +75,7 @@ enum Packet {
 thread_local! {
     static REPORT: std::cell::OnceCell<Box<dyn Fn(State)>> = const { std::cell::OnceCell::new() };
     static ACTIVE: RefCell<Weak<Session>> = const { RefCell::new(Weak::new()) };
+    #[cfg(windows)]
     static HELPER: Cell<u32> = const { Cell::new(0) };
     pub(super) static RECEIVING: Cell<bool> = const { Cell::new(false) };
 }
@@ -80,11 +96,12 @@ impl ScreenLock {
         Some(Self(()))
     }
 
-    fn relay(locked: bool) {
+    fn relay(_locked: bool) {
+        #[cfg(windows)]
         if let Some(m) = OWNER.with_borrow(Weak::upgrade)
             && let Some(helper) = m.helper.borrow().as_ref()
         {
-            helper.screen_lock(locked);
+            helper.screen_lock(_locked);
         }
     }
 }
@@ -105,26 +122,36 @@ pub(super) struct Session {
     manager: Weak<Manager>,
     sender: bool,
     bar: KvmBar,
+    #[cfg(windows)]
     edge: KvmEdge,
     timer: Timer,
     // 0 是本机，1..=4 依次对应 links。仅末尾允许有一台正在配对的设备。
     links: RefCell<Vec<Link>>,
     clipboard: RefCell<Option<clipboard::Service>>,
+    audio: RefCell<[audio::Lane; 2]>,
+    drag: RefCell<drag::State>,
+    #[cfg(windows)]
     pub(super) suspended: Cell<bool>,
+    #[cfg(target_os = "linux")]
+    returned: Cell<Option<std::time::Instant>>,
     stage: Cell<i32>,
+    retry_after: Cell<Option<std::time::Instant>>,
     code: Cell<Code>,
     reply: Cell<Option<SyncSender<Code>>>,
     consent: Cell<slint::Weak<crate::Prompt>>,
     layout: RefCell<Layout>,
     addresses: RefCell<String>,
+    #[cfg(windows)]
     bar_hwnd: Cell<HWND>,
     pointer: Cell<Option<(usize, Point)>>,
     desktop: Point,
     origin: Cell<Option<PhysicalPosition>>,
+    #[cfg(windows)]
     edge_hwnd: Cell<HWND>,
     keyboard: RefCell<Option<input::Keyboard>>,
 }
 
+#[cfg(windows)]
 fn elevated() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }
@@ -144,17 +171,8 @@ fn parse_code(text: &str) -> Result<Code> {
     Ok(Code::try_from(text)?.map(|b| b.to_ascii_uppercase()))
 }
 
-impl From<&Computer> for KvmDevice {
-    fn from(pc: &Computer) -> Self {
-        Self {
-            name: pc.name.as_str().into(),
-            system: pc.system.as_str().into(),
-            ..Default::default()
-        }
-    }
-}
-
 pub(super) fn init(m: &Rc<Manager>, id: &Identity) {
+    #[cfg(windows)]
     if !m.config.borrow().admin || !elevated() {
         return;
     }
@@ -191,13 +209,18 @@ pub(super) enum Command {
     Disconnect(Key),
     Code(Code),
     Forget(Key, bool),
+    EditDevice(Key, String, u8, bool),
     Place(usize, f32, f32, bool),
+    Audio(usize, audio::Endpoint, i32),
+    DragFiles(u64, Vec<std::path::PathBuf>),
     Stop,
     Closed,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct State {
+    #[cfg(windows)]
+    drag_probe: Option<(u64, Point)>,
     stage: i32,
     pub(super) receiving: bool,
     status: Option<String>,
@@ -205,12 +228,16 @@ pub(super) struct State {
     local_ip: String,
     addresses: String,
     code: Code,
-    devices: Vec<(Key, String)>,
+    devices: Vec<(Key, String, bool)>,
+    audio: [audio::Route; 2],
+    audio_waiting: bool,
     tiles: Vec<layout::Tile>,
 }
 
+#[cfg(windows)]
 pub(super) struct Worker(Option<std::thread::JoinHandle<()>>);
 
+#[cfg(windows)]
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = slint::quit_event_loop();
@@ -220,6 +247,24 @@ impl Drop for Worker {
     }
 }
 
+#[cfg(windows)]
+fn post_hotkey(id: u32) -> Result<()> {
+    slint::invoke_from_event_loop(move || {
+        let helper = HELPER.get();
+        if helper != 0 {
+            unsafe { PostThreadMessageW(helper, WM_HOTKEY, id as usize, 0) };
+        } else if let Some(tray) = OWNER
+            .with_borrow(Weak::upgrade)
+            .and_then(|m| m.tray.upgrade())
+        {
+            tray.invoke_hotkey(id as i32, true);
+            tray.invoke_hotkey(id as i32, false);
+        }
+    })?;
+    Ok(())
+}
+
+#[cfg(windows)]
 pub(super) fn post(cmd: Command) -> Result<()> {
     slint::invoke_from_event_loop(move || {
         if let Some(m) = OWNER.with_borrow(Weak::upgrade) {
@@ -229,6 +274,7 @@ pub(super) fn post(cmd: Command) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 impl Worker {
     pub(super) fn start(
         id: u32,
@@ -240,8 +286,7 @@ impl Worker {
             .name("kvm".into())
             .spawn(move || {
                 let run = || -> Result<()> {
-                    let _runtime =
-                        utils::WinRt::new(windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED)?;
+                    let _runtime = platform::WinRt::ui()?;
                     HELPER.set(id);
                     REPORT.with(|f| {
                         let _ = f.set(Box::new(report));
@@ -299,8 +344,21 @@ fn publish(m: &Manager, status: Option<&str>) {
         state.addresses = s.addresses.borrow().clone();
         state.devices = links
             .iter()
-            .filter_map(|l| Some((l.key()?, l.ip?.to_string())))
+            .filter_map(|l| {
+                let audio = l
+                    .live
+                    .clipboard
+                    .get()
+                    .is_some_and(|p| p.audio.is_some() && !p.closed.load(Relaxed));
+                Some((l.key()?, l.ip?.to_string(), audio))
+            })
             .collect();
+        let audio = s.audio.borrow();
+        state.audio = audio.each_ref().map(|lane| lane.route.clone());
+        state.audio_waiting = audio.iter().any(audio::Lane::waiting);
+        let [speaker, microphone] = audio.each_ref().map(audio::Lane::status);
+        s.bar.set_speaker(speaker);
+        s.bar.set_microphone(microphone);
         if s.sender {
             s.bar.set_receiver_count(state.devices.len() as i32);
         }
@@ -321,11 +379,53 @@ fn with_page(f: impl FnOnce(&Rc<Manager>, &Settings) -> Result<()>) {
     }
 }
 
+fn bind_devices(page: &Kvm, state: &State, endpoints: &mut Vec<Endpoint>) -> Vec<KvmDevice> {
+    use Endpoint::{Local, Remote};
+
+    let sender = page.get_sender();
+    page.set_count(state.devices.len() as i32);
+    let mut computers = vec![KvmDevice::default(); state.devices.len() + 1];
+    computers[0].name = LOCAL.name.as_str().into();
+    computers[0].system = LOCAL.system.as_str().into();
+    computers[0].ip = state.local_ip.as_str().into();
+    computers[0].audio = sender;
+    for (i, (_, ip, audio)) in state.devices.iter().enumerate() {
+        let device = &mut computers[i + 1];
+        device.desk = (i + 1) as i32;
+        device.ip = ip.as_str().into();
+        device.audio = sender && *audio;
+    }
+    endpoints.clear();
+    if !sender {
+        return computers;
+    }
+    endpoints.push(Local);
+    endpoints.extend(state.devices.iter().map(|(key, _, _)| Remote(*key)));
+    for (device, &key) in computers.iter_mut().zip(endpoints.iter()) {
+        device.speaker = state.audio[0].role(key);
+        device.microphone = state.audio[1].role(key);
+    }
+    page.set_local(computers[0].clone());
+    page.set_audio_hint(if state.audio_waiting {
+        "正在连接音频设备…".into()
+    } else {
+        audio::hint(&state.audio).into()
+    });
+    computers
+}
+
 pub(super) fn apply_state(state: State) {
+    #[cfg(windows)]
+    if let Some((id, at)) = state.drag_probe {
+        drag::probe(id, at);
+        return;
+    }
     RECEIVING.set(state.receiving);
-    with_page(|_, ui| {
+    with_page(|m, ui| {
         let page = ui.global::<Kvm>();
         let id = Data::load()?.kvm;
+        page.set_sender(id.sender);
+        let mut computers = bind_devices(&page, &state, &mut m.audio_endpoints.borrow_mut());
         if !id.sender || state.stage != 0 && (state.stage != 4 || page.get_stage() != 4) {
             page.set_peer(state.peer.into());
         }
@@ -337,7 +437,6 @@ pub(super) fn apply_state(state: State) {
         }
         page.set_stage(state.stage);
         page.set_clipboard_mb(id.clipboard_mb.clamp(16, 10240).into());
-        page.set_sender(id.sender);
         page.set_rate(RATES.iter().position(|n| *n == id.hz).unwrap_or(3) as i32);
         page.set_addresses(state.addresses.into());
         page.set_code(if state.code == [0; 6] {
@@ -345,19 +444,16 @@ pub(super) fn apply_state(state: State) {
         } else {
             std::str::from_utf8(&state.code)?.into()
         });
-        page.set_count(state.devices.len() as i32);
-        let mut computers = vec![KvmDevice::default(); state.devices.len() + 1];
-        computers[0] = KvmDevice::from(&*LOCAL);
-        computers[0].ip = state.local_ip.into();
         page.set_devices(utils::model(id.paired().map(|d| {
-            let mut device = KvmDevice::from(&d.computer);
+            let mut offline = KvmDevice::default();
+            let device = match state.devices.iter().position(|(key, _, _)| *key == d.key) {
+                Some(i) => &mut computers[i + 1],
+                None => &mut offline,
+            };
+            device.name = d.name().into();
+            device.system = d.computer.system.as_str().into();
             device.can_connect = d.last_ip.is_some();
-            if let Some(i) = state.devices.iter().position(|(key, _)| *key == d.key) {
-                device.desk = (i + 1) as i32;
-                device.ip = state.devices[i].1.as_str().into();
-                computers[i + 1] = device.clone();
-            }
-            device
+            device.clone()
         })));
         let count = state.tiles.len();
         page.set_tiles(utils::model(state.tiles.into_iter().map(
@@ -390,28 +486,20 @@ fn execute(m: &Rc<Manager>, cmd: Command) {
                 }
             }
             (Refresh, session) => publish(m, session.is_none().then_some("")),
-            (Role(sender), None) => {
+            (cmd @ (Role(_) | ClipboardLimit(_) | Rate(_)), None) => {
                 let mut data = Data::load()?;
-                data.kvm.sender = sender;
-                data.kvm.enabled = false;
+                let id = &mut data.kvm;
+                match cmd {
+                    Role(sender) => {
+                        id.sender = sender;
+                        id.enabled = false;
+                    }
+                    ClipboardLimit(mb) if id.sender => id.clipboard_mb = mb.clamp(16, 10240) as u16,
+                    Rate(i) if id.sender => id.hz = *RATES.get(i).ok_or("无效的控制频率")?,
+                    _ => return Ok(()),
+                }
                 data.save()?;
-                publish(m, Some(""));
-            }
-            (ClipboardLimit(mb), None) => {
-                let mut data = Data::load()?;
-                if data.kvm.sender {
-                    data.kvm.clipboard_mb = mb.clamp(16, 10240) as u16;
-                    data.save()?;
-                    publish(m, None);
-                }
-            }
-            (Rate(index), None) => {
-                let mut data = Data::load()?;
-                if data.kvm.sender {
-                    data.kvm.hz = *RATES.get(index).ok_or("无效的控制频率")?;
-                    data.save()?;
-                    publish(m, None);
-                }
+                publish(m, matches!(cmd, Role(_)).then_some(""));
             }
             (cmd @ (Listen | Start { .. } | Connect(_)), session) => {
                 let mut id = Data::load()?.kvm;
@@ -436,14 +524,11 @@ fn execute(m: &Rc<Manager>, cmd: Command) {
                     _ => return Err("请检查本机角色".into()),
                 };
                 if let Some(s) = session {
-                    if let Some(target) = target {
-                        s.add(target)?;
-                    }
-                } else {
-                    Session::start(m, target)?;
-                    if !id.sender {
-                        set_enabled(true)?;
-                    }
+                    return target.map_or(Ok(()), |target| s.add(target));
+                }
+                Session::start(m, target)?;
+                if !id.sender {
+                    set_enabled(true)?;
                 }
             }
             (Code(code), Some(s)) if s.stage.get() == 2 => {
@@ -452,6 +537,23 @@ fn execute(m: &Rc<Manager>, cmd: Command) {
                     .and_then(|reply| reply.send(code).ok())
                     .ok_or("配对已结束")?;
                 s.status(3, "正在验证配对密钥…");
+            }
+            (EditDevice(key, name, speed @ 1..=50, prevent_sleep), session) => {
+                let mut data = Data::load()?;
+                if !data.kvm.sender {
+                    return Err("仅主控端可编辑被控端设置".into());
+                }
+                let device = data.kvm.device(key, true).ok_or("设备已删除")?;
+                device.alias = identity::checked_alias(&name, &device.computer.name)?.to_owned();
+                device.speed = speed;
+                device.prevent_sleep = prevent_sleep;
+                data.save()?;
+                if let Some(s) = session.filter(|s| s.sender)
+                    && let Some(i) = s.index(key)
+                {
+                    s.links.borrow_mut()[i].configure(speed, prevent_sleep)?;
+                }
+                publish(m, None);
             }
             (Forget(key, sender), session) => {
                 let mut data = Data::load()?;
@@ -468,6 +570,11 @@ fn execute(m: &Rc<Manager>, cmd: Command) {
                 } else {
                     publish(m, None);
                 }
+            }
+            (DragFiles(id, paths), Some(s)) => s.drag_files(id, paths),
+            (Audio(lane, device, role), Some(s)) if s.sender => {
+                s.set_audio(lane, device, role)?;
+                publish(m, Some(""));
             }
             (Place(i, dx, dy, fine), Some(s)) if s.sender => {
                 s.place(i, dx, dy, fine)?;
@@ -487,11 +594,51 @@ fn execute(m: &Rc<Manager>, cmd: Command) {
 }
 
 fn dispatch(m: &Rc<Manager>, cmd: Command) -> Result<()> {
+    #[cfg(windows)]
     if !elevated() {
         return m.send_kvm(cmd);
     }
     execute(m, cmd);
     Ok(())
+}
+
+fn edit_device(m: &Rc<Manager>, ui: &Settings, index: usize) -> Result<()> {
+    let id = Data::load()?.kvm;
+    if !id.sender {
+        return Err("仅主控端可编辑被控端设置".into());
+    }
+    let device = id.paired().nth(index).ok_or("设备已删除")?;
+    let key = device.key;
+    let d = super::themed(crate::KvmDeviceDialog::new()?);
+    d.set_device_name(device.computer.name.as_str().into());
+    d.set_display_name(device.name().into());
+    d.set_speed(device.speed.clamp(1, 50).into());
+    d.set_prevent_sleep(device.prevent_sleep);
+    let weak = d.as_weak();
+    let m = m.clone();
+    d.on_save(move || {
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        let name = d.get_display_name();
+        let save = identity::checked_alias(&name, &d.get_device_name()).and_then(|alias| {
+            dispatch(
+                &m,
+                Command::EditDevice(
+                    key,
+                    alias.to_owned(),
+                    d.get_speed() as u8,
+                    d.get_prevent_sleep(),
+                ),
+            )
+        });
+        if let Err(e) = save {
+            utils::notify("保存被控端设置失败", &e.to_string());
+            return false;
+        }
+        true
+    });
+    super::show_child(Some(ui), d)
 }
 
 fn forget(m: &Rc<Manager>, ui: &Settings, index: usize) -> Result<()> {
@@ -502,11 +649,8 @@ fn forget(m: &Rc<Manager>, ui: &Settings, index: usize) -> Result<()> {
     let weak = Rc::downgrade(m);
     super::prompt(
         Some(ui),
-        "删除配对设备",
-        &format!(
-            "确定删除「{}」的配对记录和屏幕布局？当前与该设备的连接也将断开。",
-            device.computer.name
-        ),
+        "断开连接并删除配对和布局？",
+        device.name(),
         "删除",
         true,
         move || {
@@ -525,9 +669,17 @@ fn edit_input(input: &str, key: &str, address: bool) -> String {
     if key.is_empty() {
         text.pop();
     } else if let &[b] = key.as_bytes() {
-        if address && text.len() < 15 && (b.is_ascii_digit() || b == b'.') {
-            text.push(b as char);
-        } else if !address && text.len() < 6 && b.is_ascii_alphanumeric() {
+        if address {
+            let part = input.rsplit('.').next().unwrap();
+            if b == b'.' && !part.is_empty() && input.matches('.').count() < 3 {
+                text.push('.');
+            } else if b.is_ascii_digit() && part != "0" && part.len() < 3 {
+                text.push(b as char);
+                if text.rsplit('.').next().unwrap().parse::<u8>().is_err() {
+                    text.pop();
+                }
+            }
+        } else if text.len() < 6 && b.is_ascii_alphanumeric() {
             text.push(b.to_ascii_uppercase() as char);
         }
     }
@@ -536,6 +688,7 @@ fn edit_input(input: &str, key: &str, address: bool) -> String {
 
 pub(super) fn bind(ui: &Settings) {
     let page = ui.global::<Kvm>();
+    page.set_windows(cfg!(windows));
     page.set_rates(utils::model(RATES.iter().map(|hz| hz.to_string().into())));
     page.set_limit(MAX_RECEIVERS as i32);
     let send = |cmd| with_page(|m, _| dispatch(m, cmd));
@@ -546,7 +699,16 @@ pub(super) fn bind(ui: &Settings) {
     page.on_stop(move || send(Command::Stop));
     page.on_cancel(move || send(Command::Closed));
     page.on_place(move |i, dx, dy, fine| send(Command::Place(i as usize, dx, dy, fine)));
+    page.on_edit(|i| with_page(|m, ui| edit_device(m, ui, i as usize)));
     page.on_forget(|i| with_page(|m, ui| forget(m, ui, i as usize)));
+    page.on_audio(|lane, desk, role| {
+        with_page(|m, _| {
+            // 本地派发会同步刷新设备，先取出对应的端点并结束借用。
+            let endpoint = m.audio_endpoints.borrow().get(desk as usize).copied();
+            let endpoint = endpoint.ok_or("设备已断开")?;
+            dispatch(m, Command::Audio(lane as usize, endpoint, role))
+        })
+    });
     page.on_connect(|i, connected| {
         with_page(|m, _| {
             let id = Data::load()?.kvm;
@@ -583,7 +745,7 @@ pub(super) fn bind(ui: &Settings) {
 }
 
 pub(super) fn settings_closed(m: &Rc<Manager>) {
-    if m.config.borrow().admin {
+    if cfg!(target_os = "linux") || m.config.borrow().admin {
         let _ = dispatch(m, Command::Closed);
     }
 }
@@ -593,6 +755,7 @@ pub(super) fn stop(m: &Manager, reason: &str) {
     publish(m, Some(reason));
     if let Some(s) = session {
         s.close();
+        #[cfg(windows)]
         let _ = s.set_suspended(false);
         if reason.is_empty() && !s.sender {
             utils::notify_error("接收已关闭，但无法保存启动设置", set_enabled(false));
@@ -606,45 +769,100 @@ fn set_enabled(enabled: bool) -> Result<()> {
     data.save()
 }
 
-fn prepare_window(w: &winit::window::Window, kind: utils::ToolWindow) -> Result<HWND> {
-    let handle = utils::configure_tool_window(w, kind)?;
-    utils::exclude_global_mouse(handle);
+#[cfg(windows)]
+fn prepare_window(w: &winit::window::Window, kind: platform::ToolWindow) -> Result<HWND> {
+    let handle = platform::configure_tool_window(w, kind)?;
+    platform::exclude_global_mouse(handle);
     Ok(handle.0)
+}
+
+#[cfg(windows)]
+fn restore_edge_cursor(edge: HWND) {
+    unsafe {
+        // 从被控端拖回时左键还没松开，只释放边缘窗口自己的鼠标捕获。
+        if !edge.is_null() && GetCapture() == edge {
+            ReleaseCapture();
+        }
+        // ShowCursor 只恢复计数，无法撤销之前的 SetCursor(NULL)。
+        if GetCursor().is_null() {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+        }
+        ShowCursor(1);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Listener {
+    Pause,
+    Wait,
+    Resume,
+    Poll,
+}
+
+fn listener_action(
+    active: bool,
+    temporary: bool,
+    has_link: bool,
+    retry_after: Option<std::time::Instant>,
+) -> Listener {
+    if has_link {
+        if active || temporary {
+            Listener::Poll
+        } else {
+            Listener::Pause
+        }
+    } else if active && retry_after.is_none_or(|at| std::time::Instant::now() >= at) {
+        Listener::Resume
+    } else {
+        Listener::Wait
+    }
 }
 
 impl Session {
     fn start(m: &Rc<Manager>, target: Option<Target>) -> Result<()> {
+        #[cfg(windows)]
         if !m.config.borrow().admin || !elevated() {
             return Err("软件 KVM 需要开启增强权限兼容".into());
         }
+        #[cfg(target_os = "linux")]
+        linux::check_session()?;
         let sender = target.is_some();
-        let (x, y, _, _) = input::desktop();
+        let (x, y, _, _) = platform::display::desktop();
         let s = Rc::new(Self {
             manager: Rc::downgrade(m),
             sender,
             bar: super::themed(KvmBar::new()?),
+            #[cfg(windows)]
             edge: KvmEdge::new()?,
             links: RefCell::new(vec![Link::start(target, &[])?]),
             clipboard: RefCell::default(),
+            audio: RefCell::default(),
+            drag: RefCell::default(),
             timer: Timer::default(),
+            #[cfg(windows)]
             suspended: Cell::default(),
+            #[cfg(target_os = "linux")]
+            returned: Cell::default(),
             stage: Cell::new(1),
+            retry_after: Cell::default(),
             code: Cell::new(if sender { [0; 6] } else { identity::code()? }),
             reply: Cell::default(),
             consent: Cell::default(),
             layout: RefCell::default(),
             addresses: RefCell::default(),
+            #[cfg(windows)]
             bar_hwnd: Cell::default(),
             pointer: Cell::default(),
             desktop: (x, y),
             origin: Cell::default(),
+            #[cfg(windows)]
             edge_hwnd: Cell::default(),
             keyboard: RefCell::default(),
         });
         s.bar.set_sender(sender);
         m.keys.borrow().kvm_shortcut(true)?;
         m.kvm.replace(Some(s.clone()));
-        for window in [s.bar.window(), s.edge.window()] {
+        let bind_close = |window: &slint::Window| {
             let weak = Rc::downgrade(&s);
             window.on_close_requested(move || {
                 if let Some(m) = weak.upgrade().and_then(|s| s.manager.upgrade()) {
@@ -652,7 +870,26 @@ impl Session {
                 }
                 slint::CloseRequestResponse::HideWindow
             });
+        };
+        bind_close(s.bar.window());
+        #[cfg(windows)]
+        {
+            let bar = s.bar.as_weak();
+            s.bar.window().on_winit_window_event(move |_, event| {
+                if let WindowEvent::CursorEntered { .. } | WindowEvent::CursorLeft { .. } = event
+                    && let Some(bar) = bar.upgrade()
+                {
+                    bar.set_expanded(
+                        !bar.get_controlling()
+                            && matches!(event, WindowEvent::CursorEntered { .. }),
+                    );
+                }
+                EventResult::Propagate
+            });
         }
+        #[cfg(windows)]
+        bind_close(s.edge.window());
+        #[cfg(windows)]
         if sender {
             let weak = Rc::downgrade(&s);
             s.edge.window().on_winit_window_event(move |_, e| {
@@ -668,7 +905,15 @@ impl Session {
         let weak = Rc::downgrade(&s);
         s.timer.start(TimerMode::Repeated, TICK, move || {
             if let Some(s) = weak.upgrade() {
-                s.check(s.tick());
+                let result = s.tick();
+                if s.sender {
+                    s.check(result);
+                } else if let Err(e) = result {
+                    // 唤醒时桌面和网卡可能尚未恢复。只清理连接，不关闭客户端。
+                    s.retry_after
+                        .set(Some(std::time::Instant::now() + Duration::from_secs(3)));
+                    s.pause_listener(&format!("{e}，正在等待重新监听"));
+                }
             }
         });
         let status = if sender {
@@ -688,6 +933,15 @@ impl Session {
             .borrow()
             .iter()
             .position(|l| l.key() == Some(key))
+    }
+
+    fn data_peer(&self, key: Key) -> Option<std::sync::Arc<clipboard::Peer>> {
+        self.links.borrow()[self.index(key)?]
+            .live
+            .clipboard
+            .get()
+            .filter(|p| !p.closed.load(Relaxed))
+            .cloned()
     }
 
     fn add(&self, target: Target) -> Result<()> {
@@ -712,10 +966,15 @@ impl Session {
         if let Some((active, pos)) = self.pointer.get() {
             if active == desk {
                 self.unlock();
+                #[cfg(windows)]
                 let _ = self.set_suspended(false);
             } else if active > desk {
                 self.pointer.set(Some((active - 1, pos)));
             }
+        }
+        if let Some(key) = self.links.borrow()[i].key() {
+            self.cancel_drag_for(key);
+            self.remove_audio(key);
         }
         if self.links.borrow_mut().remove(i).remote.is_some() {
             self.layout.borrow_mut().remove(desk);
@@ -748,35 +1007,43 @@ impl Session {
     fn show_bar(self: &Rc<Self>) -> Result<()> {
         let weak = Rc::downgrade(self);
         let bar = self.bar.clone_strong();
+        bar.set_fixed_height(cfg!(target_os = "linux"));
+        #[cfg(windows)]
         let edge = self.edge.clone_strong();
         slint::spawn_local(async move {
             let window = bar.window();
             let native = window.winit_window().await;
+            #[cfg(windows)]
             let control = edge.window().winit_window().await;
             let Some(s) = weak.upgrade() else { return };
             let result = (|| -> Result<()> {
                 let w = native?;
-                let handle = prepare_window(&w, utils::ToolWindow::Popup)?;
-                s.edge_hwnd
-                    .set(prepare_window(&*control?, utils::ToolWindow::Cursor)?);
-                edge.window().set_size(slint::PhysicalSize::new(1, 1));
-                // 只显示一次，闲置时停在虚拟桌面外，避免首次命中依赖异步显隐和 DPI 初始化。
-                s.park_edge();
-                edge.show()?;
-                // 自启动时原生窗口可能先于 Slint 的 no-frame 初始化，按实际内容尺寸首次显示。
-                window.set_size(slint::LogicalSize::new(
-                    bar.get_bar_width(),
-                    bar.get_strip_height(),
-                ));
-                bar.show()?;
-                let p = utils::cursor_position(window);
-                if let Some((_, r)) = native::monitor(POINT { x: p.x, y: p.y }) {
-                    window.set_position(PhysicalPosition::new(
-                        r.left + (r.right - r.left - w.outer_size().width as i32) / 2,
-                        r.top,
+                #[cfg(target_os = "linux")]
+                linux::show_bar(&bar, &w)?;
+                #[cfg(windows)]
+                {
+                    let handle = prepare_window(&w, platform::ToolWindow::Popup)?;
+                    s.edge_hwnd
+                        .set(prepare_window(&*control?, platform::ToolWindow::Cursor)?);
+                    edge.window().set_size(slint::PhysicalSize::new(1, 1));
+                    // 只显示一次，闲置时停在虚拟桌面外，避免首次命中依赖异步显隐和 DPI 初始化。
+                    s.park_edge();
+                    edge.show()?;
+                    window.set_size(slint::LogicalSize::new(
+                        bar.get_bar_width(),
+                        bar.get_strip_height(),
                     ));
+                    bar.show()?;
+                    let p = utils::cursor_position(window);
+                    if let Some(info) = platform::display::monitor_at(p.x, p.y) {
+                        let r = info.rcMonitor;
+                        window.set_position(PhysicalPosition::new(
+                            r.left + (r.right - r.left - w.outer_size().width as i32) / 2,
+                            r.top,
+                        ));
+                    }
+                    s.bar_hwnd.set(handle);
                 }
-                s.bar_hwnd.set(handle);
                 if s.sender {
                     slint::winit_030::invoke_from_active_event_loop(|e| {
                         e.listen_device_events(DeviceEvents::Always)
@@ -791,29 +1058,15 @@ impl Session {
         Ok(())
     }
 
-    fn update_bar(&self, p: PhysicalPosition) {
-        if !self.sender {
-            self.bar.set_grade(self.links.borrow()[0].grade());
-        }
-        let mut r = RECT::default();
-        if unsafe { GetWindowRect(self.bar_hwnd.get(), &mut r) } != 0 {
-            self.bar.set_expanded(
-                self.pointer.get().is_none()
-                    && (r.left..r.right).contains(&p.x)
-                    && (r.top..r.bottom).contains(&p.y),
-            );
-        }
-    }
-
     fn ready(&self, i: usize) -> Result<()> {
+        self.links.borrow_mut()[i].ready()?;
         let links = self.links.borrow();
-        links[i].send(Packet::Start)?;
         self.status(
             4,
             if links[i].live.clipboard.get().is_some() {
                 ""
             } else {
-                "键鼠已连接，剪贴板同步不可用，请检查对端版本及网络设置"
+                "键鼠已连接，剪贴板同步失败"
             },
         );
         Ok(())
@@ -849,17 +1102,20 @@ impl Session {
         }
     }
 
-    fn dismiss_consent(&self) {
+    fn clear_links(&self) {
+        self.drag.take();
         if let Some(dialog) = self.consent.take().upgrade() {
             dialog
                 .window()
                 .dispatch_event(slint::platform::WindowEvent::CloseRequested);
         }
+        self.clipboard.take();
+        self.links.borrow_mut().clear();
+        self.close_audio();
     }
 
     pub(super) fn close(&self) {
         self.timer.stop();
-        self.dismiss_consent();
         self.reply.take();
         if let Some(m) = self.manager.upgrade() {
             let _ = m.keys.borrow().kvm_shortcut(false);
@@ -871,23 +1127,26 @@ impl Session {
                 e.listen_device_events(DeviceEvents::WhenFocused)
             });
         }
+        #[cfg(windows)]
         let _ = self.edge.hide();
-        self.clipboard.take();
-        self.links.borrow_mut().clear();
+        self.clear_links();
         let _ = self.bar.hide();
     }
 
+    #[cfg(windows)]
     fn set_suspended(&self, suspended: bool) -> Result<()> {
         let m = self.manager.upgrade().ok_or("设置已关闭")?;
         if self.suspended.replace(suspended) == suspended {
             return Ok(());
         }
-        let helper = HELPER.get();
-        if helper != 0 {
+        if HELPER.get() != 0 {
+            let helper = HELPER.get();
             unsafe {
                 PostThreadMessageW(helper, super::input::KVM_ACTIVE, suspended.into(), 0);
             }
-        } else if suspended {
+            return Ok(());
+        }
+        if suspended {
             m.keys.borrow_mut().suspend();
         } else {
             m.sync_input(m.window.borrow().upgrade().as_ref(), true);
@@ -895,21 +1154,45 @@ impl Session {
         Ok(())
     }
 
-    fn listen(&self, reason: &str) -> Result<()> {
+    fn pause_listener(&self, reason: &str) {
         self.restore_cursor();
-        self.dismiss_consent();
-        self.clipboard.take();
-        self.links.borrow_mut().clear();
+        self.clear_links();
         self.bar.set_ip("".into());
         self.addresses.borrow_mut().clear();
+        self.status(1, reason);
+    }
+
+    fn listen(&self, reason: &str) -> Result<()> {
+        self.pause_listener(&format!("{}，等待下次连接", reason));
         self.links.borrow_mut().push(Link::start(None, &[])?);
-        self.status(1, &format!("{}，等待下次连接", reason));
         Ok(())
     }
 
     fn tick(self: &Rc<Self>) -> Result<()> {
-        if !input::desktop_active() {
+        let active = input::desktop_active();
+        #[cfg(windows)]
+        let paused = !self.sender && !active && input::session_unlocked();
+        #[cfg(not(windows))]
+        let paused = false;
+        if self.sender && !active {
             return Err("桌面已锁定".into());
+        }
+        if !self.sender {
+            let has_link = !self.links.borrow().is_empty();
+            match listener_action(active, paused, has_link, self.retry_after.get()) {
+                Listener::Pause => {
+                    self.pause_listener("桌面已锁定，解锁后继续等待连接");
+                    return Ok(());
+                }
+                Listener::Resume => {
+                    self.retry_after.take();
+                    self.links.borrow_mut().push(Link::start(None, &[])?);
+                    self.status(1, "已开启接收，等待控制端连接");
+                    return Ok(());
+                }
+                Listener::Wait => return Ok(()),
+                Listener::Poll => {}
+            }
         }
         if let Some((desk, _)) = self.pointer.get()
             && self
@@ -922,7 +1205,7 @@ impl Session {
             return Ok(());
         }
         let sender = self.sender;
-        if !sender && self.bar_hwnd.get().is_null() {
+        if !sender && !self.bar.window().is_visible() {
             return Ok(());
         }
         let count = self.links.borrow().len();
@@ -937,26 +1220,36 @@ impl Session {
                 }
             }
         }
-        if self.bar_hwnd.get().is_null() {
+        self.poll_audio();
+        self.poll_drag();
+        if paused || !self.bar.window().is_visible() {
             return Ok(());
         }
-        let p = utils::cursor_position(self.bar.window());
-        self.update_bar(p);
+        if !sender {
+            self.bar.set_grade(self.links.borrow()[0].grade());
+        }
+        #[cfg(target_os = "linux")]
+        let p = self.update_bar()?;
         if self.pointer.get().is_some() {
             // 切换活动窗口时系统可能释放光标限制。
+            #[cfg(windows)]
             self.sync_pointer_lock()?;
         } else if !sender {
             // 被控端只遮住离开时的一个像素，不锁定本机鼠标。
             let link = &self.links.borrow()[0];
             if !link.cursor_away() {
                 self.restore_cursor();
-            } else if let Some(origin) = self.origin.get() {
-                if p != origin {
+            } else {
+                #[cfg(windows)]
+                let p = utils::cursor_position(self.bar.window());
+                if let Some(origin) = self.origin.get() {
+                    if p != origin {
+                        link.cancel_cursor_hide();
+                        self.restore_cursor();
+                    }
+                } else if !self.hide_away_cursor(p)? {
                     link.cancel_cursor_hide();
-                    self.restore_cursor();
                 }
-            } else if !self.hide_cursor(POINT { x: p.x, y: p.y })? {
-                link.cancel_cursor_hide();
             }
         }
         Ok(())
@@ -964,9 +1257,11 @@ impl Session {
 
     fn poll(self: &Rc<Self>, i: usize) -> Result<()> {
         let sender = self.sender;
-        let notice = self.links.borrow()[i].poll()?;
+        let Some(notice) = self.links.borrow()[i].poll()? else {
+            return Ok(());
+        };
         match notice {
-            Some(Notice::Listening(addresses)) => {
+            Notice::Listening(addresses) => {
                 self.bar
                     .set_ip(addresses.lines().next().unwrap_or("").into());
                 self.addresses.replace(addresses);
@@ -974,37 +1269,40 @@ impl Session {
                     publish(&m, None);
                 }
             }
-            Some(Notice::Peer(ip, local)) => {
+            Notice::Peer(ip, local) => {
                 self.bar.set_ip(local.to_string().into());
                 self.links.borrow_mut()[i].ip = Some(ip);
                 self.status(1, "正在验证设备身份…");
             }
-            Some(Notice::Code(reply)) if sender => {
+            Notice::Code(reply) if sender => {
                 self.reply.set(Some(reply));
                 self.status(2, "请在 60 秒内输入被控端的配对密钥");
             }
-            Some(Notice::Code(reply)) => {
+            Notice::Code(reply) => {
                 reply
                     .send(self.code.replace(identity::code()?))
                     .map_err(|_| "配对已取消")?;
                 self.status(1, "正在验证配对密钥…");
             }
-            Some(Notice::Waiting) => self.status(3, "身份验证成功，等待被控端授权…"),
-            Some(Notice::Blocked) => {
+            Notice::Waiting => self.status(3, "身份验证成功，等待被控端授权…"),
+            Notice::Blocked => {
                 if self.pointer.get().is_some_and(|(desk, _)| desk == i + 1) {
                     self.leave(i + 1)?;
-                    utils::notify(
-                        "键鼠已返回本机",
-                        "被控端未能执行输入。如需操作管理员窗口，请在被控端以管理员身份启动 ZhuoQue。",
-                    );
+                    utils::notify("键鼠已返回本机", "请检查被控端的桌面状态和输入权限。");
                 }
             }
-            Some(Notice::Approve(reply)) => {
+            Notice::Approve(reply) => {
                 self.status(3, "请确认是否授权这台控制端");
                 let dialog = super::themed(crate::Prompt::new()?);
-                dialog.set_heading("允许这台电脑控制本机？".into());
-                dialog.set_message(format!("{} 已通过配对密钥验证。配对后，只要允许接收，该设备即可直接控制本机，包括管理员窗口。连接后新复制的文本和文件会按需共享给控制端及其余已连接的被控端。", self.links.borrow()[i].ip.ok_or("连接已断开")?).into());
-                dialog.set_accept_label("允许并配对".into());
+                let ip = self.links.borrow()[i].ip.ok_or("连接已断开")?;
+                dialog.set_heading(format!("授权 {ip}？").into());
+                let scope = if cfg!(windows) {
+                    "管理员窗口"
+                } else {
+                    "X11桌面"
+                };
+                dialog.set_message(format!("可控{scope}，共享剪贴板、文件、扬声器和麦克风").into());
+                dialog.set_accept_label("配对并允许控制".into());
                 dialog.set_warning(true);
                 dialog.on_accepted(move || {
                     let _ = reply.try_send(());
@@ -1012,7 +1310,7 @@ impl Session {
                 self.consent.set(dialog.as_weak());
                 super::show_child(None::<&Settings>, dialog)?;
             }
-            Some(Notice::Authorized(desktops, key, computer, peer, new)) => {
+            Notice::Authorized(desktops, key, computer, peer, new) => {
                 if self.index(key).is_some() {
                     return Err("该设备已连接".into());
                 }
@@ -1032,7 +1330,14 @@ impl Session {
                     }
                     return Ok(());
                 };
-                self.links.borrow_mut()[i].remote = Some((key, remote));
+                {
+                    let link = &mut self.links.borrow_mut()[i];
+                    link.remote = Some((key, remote));
+                    if sender {
+                        let device = data.kvm.device(key, true).ok_or("设备未配对")?;
+                        link.configure(device.speed, device.prevent_sleep)?;
+                    }
+                }
                 if let Some(peer) = self.links.borrow()[i].live.clipboard.get() {
                     let mut service = self.clipboard.borrow_mut();
                     let clip = service.get_or_insert_with(|| {
@@ -1052,22 +1357,22 @@ impl Session {
                         peers.push((desktop, device.layout.as_slice()));
                     }
                     self.layout.replace(Layout::new(&local, &peers));
-                    if self.bar_hwnd.get().is_null() {
+                    if !self.bar.window().is_visible() {
                         return self.show_bar();
                     }
                 }
                 // 被控端保留本机热键注册，转入的按键沿用本机的快捷键和动作。
                 self.ready(i)?;
             }
-            Some(Notice::End(reason)) if !sender && self.links.borrow()[i].ip.is_some() => {
+            Notice::End(reason) if !sender && self.links.borrow()[i].ip.is_some() => {
                 self.listen(&reason)?
             }
-            Some(Notice::End(reason)) => return Err(reason.into()),
-            None => {}
+            Notice::End(reason) => return Err(reason.into()),
         }
         Ok(())
     }
 
+    #[cfg(windows)]
     fn park_edge(&self) {
         self.edge.window().set_position(PhysicalPosition::new(
             self.desktop.0 - 2,
@@ -1075,7 +1380,8 @@ impl Session {
         ));
     }
 
-    fn enter(&self, delta: Point) -> Result<()> {
+    #[cfg(windows)]
+    fn enter(&self, delta: Point, carrying: bool) -> Result<()> {
         let mut p = POINT::default();
         if unsafe { GetCursorPos(&mut p) } == 0 {
             return Ok(());
@@ -1084,11 +1390,16 @@ impl Session {
         let Some((desk, pos)) = self.layout.borrow().enter(at, delta) else {
             return Ok(());
         };
-        if input::busy()
-            || !input::desktop_active()
+        if !input::desktop_active()
             || !native::can_switch_screen(p)
             || unsafe { WindowFromPoint(p) } == self.bar_hwnd.get()
         {
+            return Ok(());
+        }
+        if input::busy() && !carrying {
+            if input::left_drag() {
+                self.probe_drag(desk, pos, delta);
+            }
             return Ok(());
         }
         // 内移一个物理像素，让系统将鼠标命中和光标交给接收窗口，避开任务栏边缘。
@@ -1103,10 +1414,17 @@ impl Session {
         let link = &self.links.borrow()[desk - 1];
         let keys = input::Keyboard::install(self.bar_hwnd.get(), link, link.position(pos))?;
         self.keyboard.replace(Some(keys));
+        self.bar.set_expanded(false);
         self.bar.set_controlling(true);
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn hide_away_cursor(&self, p: PhysicalPosition) -> Result<bool> {
+        self.hide_cursor(POINT { x: p.x, y: p.y })
+    }
+
+    #[cfg(windows)]
     fn hide_cursor(&self, p: POINT) -> Result<bool> {
         let hwnd = self.edge_hwnd.get();
         if unsafe {
@@ -1135,13 +1453,15 @@ impl Session {
         Ok(true)
     }
 
+    #[cfg(windows)]
     fn restore_cursor(&self) {
         if self.origin.take().is_some() {
             self.park_edge();
-            unsafe { ShowCursor(1) };
+            restore_edge_cursor(self.edge_hwnd.get());
         }
     }
 
+    #[cfg(windows)]
     fn sync_pointer_lock(&self) -> Result<()> {
         let Some(p) = self.origin.get() else {
             return Ok(());
@@ -1171,6 +1491,7 @@ impl Session {
         if self.pointer.take().is_some() {
             self.keyboard.take();
             self.bar.set_controlling(false);
+            #[cfg(windows)]
             let _ = self.sync_pointer_lock();
         }
         self.restore_cursor();
@@ -1178,10 +1499,12 @@ impl Session {
 
     fn leave(&self, desk: usize) -> Result<()> {
         self.unlock();
+        #[cfg(windows)]
         self.set_suspended(false)?;
         self.links.borrow()[desk - 1].send(Packet::Leave)
     }
 
+    #[cfg(windows)]
     fn event(event: &WindowEvent, send: impl Fn(Packet)) -> EventResult {
         match event {
             WindowEvent::KeyboardInput { .. } => {} // 键盘由独立钩子转发。
@@ -1225,11 +1548,21 @@ pub(crate) fn motion(delta: (f64, f64)) {
         return;
     };
     let delta = (delta.0 as i32, delta.1 as i32);
-    let Some((desk, at)) = s.pointer.get() else {
-        s.check(s.enter(delta));
-        return;
+    match s.pointer.get() {
+        None => s.check(s.enter(delta, false)),
+        #[cfg(windows)]
+        Some((desk, at)) => travel(&s, desk, at, delta),
+        // Linux 抓取期间只处理同一 X 连接上的有序事件。
+        #[cfg(target_os = "linux")]
+        Some(_) => {}
+    }
+}
+
+fn travel(s: &Session, desk: usize, at: Point, delta: Point) {
+    let (locked, delta) = {
+        let link = &mut s.links.borrow_mut()[desk - 1];
+        (link.live.locked(), link.speed.apply(delta))
     };
-    let locked = s.links.borrow()[desk - 1].live.locked();
     let Some((to, pos)) = s.layout.borrow().travel(desk, at, delta, locked) else {
         return;
     };
@@ -1239,30 +1572,39 @@ pub(crate) fn motion(delta: (f64, f64)) {
             let packet = s.links.borrow()[desk - 1].position(pos);
             s.send(desk, packet);
         }
-    } else if !input::dragging() {
-        if to == 0 {
-            if let Err(e) = s.leave(desk) {
-                s.remove(desk - 1, &e.to_string());
-            }
-            unsafe {
-                SetCursorPos(s.desktop.0 + pos.0, s.desktop.1 + pos.1);
-            }
-        } else {
-            let result = {
-                let link = &s.links.borrow()[to - 1];
-                s.keyboard
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .switch(link, link.position(pos))
-            };
-            if matches!(result, Ok(false)) {
-                return;
-            }
-            s.pointer.set(Some((to, pos)));
-            if let Err(e) = result {
-                s.remove(to - 1, &e.to_string());
-            }
+    } else if input::dragging() || s.drag_in_progress() {
+        s.probe_drag(to, pos, delta);
+    } else {
+        switch_desk(s, desk, to, pos);
+    }
+}
+
+fn switch_desk(s: &Session, desk: usize, to: usize, pos: Point) {
+    if to == 0 {
+        if let Err(e) = s.leave(desk) {
+            s.remove(desk - 1, &e.to_string());
+        }
+        #[cfg(target_os = "linux")]
+        s.check(s.return_pointer(pos));
+        #[cfg(windows)]
+        unsafe {
+            SetCursorPos(s.desktop.0 + pos.0, s.desktop.1 + pos.1);
+        }
+    } else {
+        let result = {
+            let link = &s.links.borrow()[to - 1];
+            s.keyboard
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .switch(link, link.position(pos))
+        };
+        if matches!(result, Ok(false)) {
+            return;
+        }
+        s.pointer.set(Some((to, pos)));
+        if let Err(e) = result {
+            s.remove(to - 1, &e.to_string());
         }
     }
 }

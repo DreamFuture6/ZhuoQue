@@ -1,11 +1,11 @@
 use super::{Recorder, save_dialog};
 use crate::{
     AudioRecorder, Result,
-    record_native::{CANCELLED, PAUSED, RUNNING, STOPPED, audio::Recording},
-    utils::{
-        center_window, fit_position, focus_window, notify, notify_error, prepare_tool_window,
-        work_area,
+    platform::{
+        prepare_tool_window,
+        record::{CANCELLED, PAUSED, RUNNING, STOPPED, audio::Recording},
     },
+    utils::{center_window, fit_position, focus_window, notify, notify_error, work_area},
 };
 use slint::{ComponentHandle, Timer, TimerMode, winit_030::WinitWindowAccessor};
 use std::{
@@ -35,10 +35,28 @@ impl Recorder {
             focus_window(m.ui.window());
             return Ok(());
         }
-        let ui = crate::settings::themed(AudioRecorder::new()?);
+        self.check_idle()?;
+        let m = Rc::new(Manager {
+            owner: Rc::downgrade(self),
+            ui: crate::settings::themed(AudioRecorder::new()?),
+            recording: Arc::default(),
+            job: RefCell::default(),
+            file: RefCell::default(),
+            timer: Timer::default(),
+        });
+        // 在等待原生窗口前占用录制入口，避免连续快捷键打开两个窗口。
+        self.audio.replace(Some(m.clone()));
+        m.open().await.inspect_err(|_| m.close())
+    }
+}
+
+impl Manager {
+    async fn open(self: &Rc<Self>) -> Result<()> {
+        let ui = &self.ui;
         let window = ui.window().winit_window().await?;
         prepare_tool_window(&window);
-        crate::utils::exclude_global_mouse(crate::utils::win32_handle(&window)?);
+        #[cfg(windows)]
+        crate::platform::exclude_global_mouse(crate::platform::win32_handle(&window)?);
         center_window(ui.window(), &window);
         let weak = ui.as_weak();
         ui.on_resize(move |width, height| {
@@ -52,40 +70,23 @@ impl Recorder {
                 w.set_size(size);
             }
         });
-        let window = Arc::downgrade(&window);
-        ui.on_move_window(move || {
-            if let Some(window) = window.upgrade() {
-                let _ = window.drag_window();
-            }
-        });
-        let m = Rc::new(Manager {
-            owner: Rc::downgrade(self),
-            ui,
-            recording: Arc::default(),
-            job: RefCell::default(),
-            file: RefCell::default(),
-            timer: Timer::default(),
-        });
-        let weak = Rc::downgrade(&m);
-        m.ui.on_action(move |action| {
+        let weak = Rc::downgrade(self);
+        ui.on_action(move |action| {
             if let Some(m) = weak.upgrade() {
                 notify_error("录音操作失败", m.action(action));
             }
         });
-        let weak = Rc::downgrade(&m);
-        m.ui.window().on_close_requested(move || {
+        let weak = Rc::downgrade(self);
+        ui.window().on_close_requested(move || {
             if let Some(m) = weak.upgrade() {
                 m.request_close();
             }
             slint::CloseRequestResponse::KeepWindowShown
         });
-        m.ui.show()?;
-        self.audio.replace(Some(m));
+        crate::platform::show_tool(ui)?;
         Ok(())
     }
-}
 
-impl Manager {
     fn action(self: &Rc<Self>, action: i32) -> Result<()> {
         let phase = self.ui.get_phase();
         match (action, phase) {
@@ -180,8 +181,8 @@ impl Manager {
         let message = match self.ui.get_phase() {
             0 => return self.close(),
             3 => return,
-            4 => "录音尚未保存，确定放弃并关闭窗口吗？",
-            _ => "关闭窗口将停止录音并丢弃本次内容，确定关闭吗？",
+            4 => "放弃未保存的录音？",
+            _ => "停止并丢弃本次录音？",
         };
         let weak = Rc::downgrade(self);
         crate::settings::prompt(

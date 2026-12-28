@@ -2,11 +2,15 @@
  * 导入及状态结构
  * ================================= */
 
-use crate::record_native::{self, CANCELLED, PAUSED, RUNNING, STOPPED, Spec, player::Player};
-use crate::utils::{
-    capture_bounds, focus_window, local_timestamp, notify, notify_error, prepare_tool_window,
-    screen_position, win32_handle,
+use crate::platform::prepare_tool_window;
+use crate::platform::record::{
+    self as record_native, CANCELLED, PAUSED, RUNNING, STOPPED, Spec, player::Player,
 };
+#[cfg(windows)]
+use crate::platform::win32_handle as native_handle;
+#[cfg(target_os = "linux")]
+use crate::platform::x11::id as native_handle;
+use crate::utils::{capture_bounds, local_timestamp, notify, notify_error, screen_position};
 use crate::{Capture, RecordOverlay, RecordToolbar, Result, ToolMenu};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, LogicalSize, PhysicalPosition, Timer, TimerMode};
@@ -24,7 +28,6 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
 
 mod audio;
 
@@ -35,22 +38,26 @@ enum Reply {
 
 #[derive(Default)]
 pub struct Recorder {
-    active: RefCell<Option<Rc<Manager>>>,
+    video: RefCell<Option<Rc<Manager>>>,
     audio: RefCell<Option<Rc<audio::Manager>>>,
 }
 
 impl Recorder {
     pub fn is_active(&self) -> bool {
-        self.active.borrow().is_some()
+        self.video.borrow().is_some() || self.audio.borrow().is_some()
+    }
+
+    fn check_idle(&self) -> Result<()> {
+        if self.is_active() {
+            return Err("请先关闭当前的录屏或录音窗口".into());
+        }
+        Ok(())
     }
 
     pub async fn start(self: &Rc<Self>, capture: &Capture, screen: (u32, u32)) -> Result<()> {
-        if self.is_active() {
-            return Err("录屏窗口已打开".into());
-        }
-
+        self.check_idle()?;
         let manager = Manager::new(Rc::downgrade(self), capture, screen)?;
-        self.active.replace(Some(manager.clone()));
+        self.video.replace(Some(manager.clone()));
         manager.start(capture).await.inspect_err(|_| {
             manager.close();
             let _ = capture.show();
@@ -78,6 +85,7 @@ struct Manager {
     discard: Cell<bool>,
 
     // 最后释放，确保录制和导出线程、播放器都已退出。
+    #[cfg(windows)]
     _platform: record_native::MfPlatform,
 }
 
@@ -113,6 +121,7 @@ impl Manager {
             elapsed_ms: Arc::default(),
             job: RefCell::default(),
             discard: Cell::new(false),
+            #[cfg(windows)]
             _platform: record_native::MfPlatform::new()?,
         });
 
@@ -216,16 +225,16 @@ impl Manager {
         let size = capture.window().size();
         capture.hide()?;
         // 事件循环中按需创建的窗口要等原生句柄就绪后再定位、设置穿透。
-        prepare_tool_window(self.overlay.window().winit_window().await?.as_ref());
+        let _overlay = self.overlay.window().winit_window().await?;
+        #[cfg(windows)]
+        prepare_tool_window(&_overlay);
         self.overlay.window().set_position(self.origin);
         self.overlay.window().set_size(size);
         prepare_tool_window(self.bar.window().winit_window().await?.as_ref());
         prepare_tool_window(self.menu.window().winit_window().await?.as_ref());
         self.prepare()?;
-        self.overlay.show()?;
-        configure_window(self.overlay.window(), true)?;
-        self.bar.show()?;
-        configure_window(self.bar.window(), false)?;
+        record_native::show_window(&self.overlay, true)?;
+        record_native::show_window(&self.bar, false)?;
 
         let weak = Rc::downgrade(self);
 
@@ -301,9 +310,9 @@ impl Manager {
         self.menu
             .window()
             .set_position(PhysicalPosition::new(bar.x + (x * scale).round() as i32, y));
-        self.menu.show()?;
-        configure_window(self.menu.window(), false)?;
-        focus_window(self.menu.window());
+        record_native::show_window(&self.menu, false)?;
+        #[cfg(not(target_os = "linux"))]
+        crate::utils::focus_window(self.menu.window());
         Ok(())
     }
 
@@ -433,7 +442,7 @@ impl Manager {
         let player = self
             .overlay
             .window()
-            .with_winit_window(|window| Player::new(win32_handle(window)?, &path, self.crop))
+            .with_winit_window(|window| Player::new(native_handle(window)?, &path, self.crop))
             .ok_or("录屏选区窗口尚未就绪")??;
 
         *self.player.borrow_mut() = Some(player);
@@ -568,7 +577,7 @@ impl Manager {
 
         // 回调只持有弱引用，当前回调返回后即销毁所有录屏窗口。
         if let Some(owner) = self.owner.upgrade() {
-            owner.active.take();
+            owner.video.take();
         }
     }
 }
@@ -589,7 +598,7 @@ fn save_dialog(
         .set_title(title)
         .add_filter(filter, &[extension])
         .set_file_name(format!("record_{}.{extension}", local_timestamp()));
-    let Some(mut path) = crate::settings::file_dialog(false, || dialog.save_file()) else {
+    let Some(mut path) = crate::platform::file_dialog(false, || dialog.save_file()) else {
         return Ok(None);
     };
 
@@ -601,22 +610,6 @@ fn save_dialog(
         path.set_extension(extension);
     }
     Ok(Some(path))
-}
-
-fn configure_window(window: &slint::Window, through: bool) -> Result<()> {
-    window
-        .with_winit_window(|w| -> Result<()> {
-            w.set_cursor_hittest(!through)?;
-
-            let hwnd = win32_handle(w)?;
-
-            unsafe {
-                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
-            }
-
-            Ok(())
-        })
-        .ok_or("录屏窗口尚未就绪")?
 }
 
 /* =================================

@@ -122,8 +122,8 @@ impl Manager {
             ui.window().with_winit_window(|w| {
                 use winit::window::WindowButtons;
                 w.set_enabled_buttons(WindowButtons::CLOSE | WindowButtons::MINIMIZE);
-                if let Ok(hwnd) = utils::win32_handle(w) {
-                    utils::mark_window(hwnd, utils::IGNORE_RESIZE);
+                if let Ok(hwnd) = crate::platform::win32_handle(w) {
+                    crate::platform::mark_window(hwnd, crate::platform::IGNORE_RESIZE);
                 }
             });
         })?;

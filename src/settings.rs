@@ -1,3 +1,4 @@
+use crate::platform::{file_dialog, set_autostart};
 use crate::utils::{focus_window, notify, notify_error};
 use crate::{AppTray, Capture, Result, Settings, Theme};
 
@@ -51,61 +52,6 @@ fn enable(_ui: &impl ComponentHandle, _on: bool) {
     }
 }
 
-// 文件对话框仍排除全局鼠标。只有配置导入保留独立任务栏入口。
-#[cfg(not(windows))]
-pub(crate) fn file_dialog(
-    _import: bool,
-    show: impl FnOnce() -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    show()
-}
-#[cfg(windows)]
-pub(crate) fn file_dialog(import: bool, show: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
-    use std::ptr::null_mut;
-    use windows_sys::Win32::{
-        Foundation::*, System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::*,
-    };
-    unsafe extern "system" fn init<const IMPORT: bool>(
-        code: i32,
-        wp: WPARAM,
-        lp: LPARAM,
-    ) -> LRESULT {
-        unsafe {
-            if code == HC_ACTION as i32 {
-                let msg = &*(lp as *const CWPSTRUCT);
-                let h = msg.hwnd;
-                if msg.message == WM_INITDIALOG && GetAncestor(h, GA_ROOT) == h {
-                    crate::utils::exclude_global_mouse(windows::Win32::Foundation::HWND(h));
-                    let style = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-                    SetWindowLongW(
-                        h,
-                        GWL_EXSTYLE,
-                        (if IMPORT {
-                            (style & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
-                        } else {
-                            (style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW
-                        }) as i32,
-                    );
-                }
-            }
-            CallNextHookEx(null_mut(), code, wp, lp)
-        }
-    }
-    let hook = unsafe {
-        SetWindowsHookExW(
-            WH_CALLWNDPROC,
-            Some(if import { init::<true> } else { init::<false> }),
-            null_mut(),
-            GetCurrentThreadId(),
-        )
-    };
-    let path = show();
-    if !hook.is_null() {
-        unsafe { UnhookWindowsHookEx(hook) };
-    }
-    path
-}
-
 // 以当前窗口中心和用户调整过的尺寸为基准，避开旧的最小、最大尺寸限制。
 fn resize_settings(ui: &Settings, ratio: f32) {
     let window = ui.window();
@@ -115,14 +61,20 @@ fn resize_settings(ui: &Settings, ratio: f32) {
     let size = window.size();
     let scaled = |n: u32| (n as f32 * ratio).round() as u32;
     let target = slint::PhysicalSize::new(scaled(size.width), scaled(size.height));
-    let mut pos = window.position();
-    pos.x += (size.width as i32 - target.width as i32) / 2;
-    pos.y += (size.height as i32 - target.height as i32) / 2;
+    // X11 窗口管理器按中心调整尺寸，再手动移位会重复偏移。
+    #[cfg(not(target_os = "linux"))]
+    let pos = {
+        let mut pos = window.position();
+        pos.x += (size.width as i32 - target.width as i32) / 2;
+        pos.y += (size.height as i32 - target.height as i32) / 2;
+        pos
+    };
     let weak = ui.as_weak();
     // Slint 通过零延时任务更新原生窗口约束，同一时刻的任务不保证先后顺序。
     slint::Timer::single_shot(std::time::Duration::from_millis(1), move || {
         let Some(ui) = weak.upgrade() else { return };
         let window = ui.window();
+        #[cfg(not(target_os = "linux"))]
         window.with_winit_window(|w| {
             if let Some(area) = crate::utils::work_area(w, window.position()) {
                 window.set_position(crate::utils::fit_position(pos, target, area));
@@ -132,13 +84,23 @@ fn resize_settings(ui: &Settings, ratio: f32) {
     });
 }
 
+#[cfg(windows)]
+fn settings_window(w: &winit::window::Window) {
+    if let Ok(hwnd) = crate::platform::win32_handle(w) {
+        crate::platform::exclude_global_mouse(hwnd);
+    }
+    w.set_skip_taskbar(false);
+}
+
 pub(crate) async fn show_window(ui: &impl ComponentHandle) -> Result<()> {
     let window = ui.window();
     let w = window.winit_window().await?;
     crate::utils::center_window(window, &w);
+    #[cfg(target_os = "linux")]
+    crate::platform::display::prepare_position(&w, None);
     ui.show()?;
     #[cfg(windows)]
-    w.set_skip_taskbar(false);
+    settings_window(&w);
     Ok(())
 }
 
@@ -160,18 +122,13 @@ fn show_child(
                 owner.is::<Settings>() || owner.is::<crate::PinHistory>()
             });
             #[cfg(windows)]
-            if settings_dialog {
-                if let Ok(hwnd) = crate::utils::win32_handle(&native) {
-                    crate::utils::exclude_global_mouse(hwnd);
-                }
-            } else {
-                crate::utils::prepare_tool_window(&native);
+            if !settings_dialog {
+                crate::platform::prepare_tool_window(&native);
             }
-            crate::utils::center_dialog(
-                window,
-                &native,
-                parent.as_ref().map(ComponentHandle::window),
-            );
+            let owner = parent.as_ref().map(ComponentHandle::window);
+            crate::utils::center_dialog(window, &native, owner);
+            #[cfg(target_os = "linux")]
+            crate::platform::display::prepare_position(&native, owner);
             if let Some(ui) = &parent {
                 let weak = ui.as_weak();
                 window.on_close_requested(move || {
@@ -185,9 +142,13 @@ fn show_child(
                 });
             }
             d.show()?;
+            #[cfg(target_os = "linux")]
+            if (&d as &dyn std::any::Any).is::<crate::Prompt>() {
+                crate::platform::display::keep_above(&native);
+            }
             #[cfg(windows)]
             if settings_dialog {
-                native.set_skip_taskbar(false);
+                settings_window(&native);
             }
             if let Some(ui) = &parent {
                 enable(ui, false);
@@ -200,23 +161,38 @@ fn show_child(
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod data;
 mod gestures;
 #[cfg(windows)]
+#[path = "platform/windows/input.rs"]
+pub mod input;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/input.rs"]
 pub mod input;
 mod keys;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod kvm;
 use keys::{Bindings, Shortcuts};
 
-// Slint 的全局属性按窗口实例化，所有窗口绑定同一份外观数据。
+// 各窗口共享用户模式、强调色、缩放和系统模式。系统模式不写回用户配置。
 thread_local! {
-    static APPEARANCE: ModelRc<i32> = ModelRc::from([0, 0, 100]);
-    #[cfg(target_os = "windows")]
+    static APPEARANCE: ModelRc<i32> = ModelRc::from([0, 0, 100, 0]);
+    #[cfg(any(windows, target_os = "linux"))]
     static OWNER: RefCell<std::rc::Weak<Manager>> = RefCell::default();
+    #[cfg(any(windows, target_os = "linux"))]
+    static CLEAR_ON_EXIT: Cell<Option<PathBuf>> = const { Cell::new(None) };
     #[cfg(windows)]
     static EDITOR: RefCell<std::rc::Weak<Manager>> = RefCell::default();
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn system_theme(mode: i32) {
+    APPEARANCE.with(|model| {
+        if model.row_data(3) != Some(mode) {
+            model.set_row_data(3, mode);
+        }
+    });
 }
 
 pub fn themed<T: ComponentHandle>(ui: T) -> T
@@ -231,8 +207,20 @@ where
 pub(crate) fn tool_menu() -> Result<crate::ToolMenu> {
     let menu = themed(crate::ToolMenu::new()?);
     let weak = menu.as_weak();
-    menu.window().on_winit_window_event(move |_, event| {
-        if matches!(event, WindowEvent::Focused(false))
+    // X11 映射菜单时会先上报当前焦点，只有真正失去焦点才收起。
+    let mut focused = false;
+    menu.window().on_winit_window_event(move |_window, event| {
+        #[cfg(target_os = "linux")]
+        if matches!(event, WindowEvent::Occluded(false)) && _window.is_visible() {
+            _window.with_winit_window(|w| {
+                if w.is_visible() == Some(false) {
+                    crate::platform::display::focus_mapped(w);
+                }
+            });
+        }
+        if let WindowEvent::Focused(now) = event
+            && std::mem::replace(&mut focused, *now)
+            && !now
             && let Some(menu) = weak.upgrade()
         {
             let _ = menu.hide();
@@ -364,6 +352,7 @@ impl Default for crate::mouse::Config {
             ("C", "计算器", "Execute", "calc.exe"),
             ("O", "文字识别", "Internal", "OCR"),
             ("S", "保存", "SendKeys", "Ctrl+S"),
+            ("M", "打开配置界面", "Internal", "Settings"),
         ]
         .into_iter()
         .map(|(sign, name, cmd, param)| crate::mouse::Action {
@@ -464,8 +453,12 @@ impl Config {
         APPEARANCE.with(|model| {
             let previous = model.row_data(2).unwrap();
             let scale = i32::from(self.ui_scale);
-            model.set_row_data(0, self.mode.into());
-            model.set_row_data(1, self.accent.into());
+            // 同值写回也会使依赖主题的半透明图标重新绘制。
+            for (i, value) in [self.mode, self.accent].into_iter().enumerate() {
+                if model.row_data(i) != Some(value.into()) {
+                    model.set_row_data(i, value.into());
+                }
+            }
             (scale != previous).then(|| {
                 model.set_row_data(2, scale);
                 scale as f32 / previous as f32
@@ -552,8 +545,7 @@ fn merge_fields(mut current: Fields, mut incoming: Fields) -> Result<Config> {
 fn write_json(path: &Path, data: &impl Serialize) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无法获取配置目录")?)?;
     serde_json::to_writer_pretty(&mut temp, data)?;
-    temp.persist(path)?;
-    Ok(())
+    crate::storage::persist(temp, path)
 }
 
 fn transfer_path(ui: &Settings, import: bool) -> Option<PathBuf> {
@@ -577,13 +569,17 @@ fn transfer_path(ui: &Settings, import: bool) -> Option<PathBuf> {
 }
 
 pub(crate) struct Manager {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     kvm: RefCell<Option<Rc<kvm::Session>>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    audio_endpoints: RefCell<Vec<kvm::Endpoint>>,
     #[cfg(windows)]
     helper: RefCell<Option<input::Helper>>,
     #[cfg(windows)]
+    helper_failed: Cell<bool>,
+    #[cfg(any(windows, target_os = "linux"))]
     tray: slint::Weak<AppTray>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     listener: RefCell<Option<crate::mouse::native::Listener>>,
     pins: Rc<crate::pin::Manager>,
     zone: Rc<crate::drop_zone::Zone>,
@@ -613,15 +609,86 @@ fn load() -> Result<(PathBuf, Config)> {
     Ok((path, config))
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn startup_identity() -> Result<kvm::identity::Identity> {
+    let data = data::Data::startup().inspect_err(|e| {
+        let title = "桌雀无法启动";
+        let message = e.to_string();
+        if rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(title)
+            .set_description(&message)
+            .show()
+            == rfd::MessageDialogResult::Cancel
+        {
+            notify(title, &message);
+        }
+    })?;
+    Ok(data.kvm)
+}
+
+// 主进程及输入助手停止写入、文件保护解除后再清除，仍持有单实例锁。
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn clear_on_exit() -> Result<bool> {
+    let Some(json) = CLEAR_ON_EXIT.take() else {
+        return Ok(false);
+    };
+    let dat = data::Data::path()?;
+    clear_files(&json, &dat, || set_autostart(false))?;
+    Ok(true)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn clear_files(
+    json: &Path,
+    dat: &Path,
+    disable_startup: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // 同目录暂存，任一文件被占用时保留两份数据。
+    let stage = |path: &Path| -> Result<_> {
+        if !path.symlink_metadata()?.is_file() {
+            return Err("配置不是普通文件".into());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无法获取配置目录")?)?
+            .into_temp_path();
+        fs::rename(path, &tmp)?;
+        // 回滚时即使目录权限发生变化，也保留未能移回的原文件。
+        tmp.disable_cleanup(true);
+        Ok(tmp)
+    };
+    let config = stage(json)?;
+    let restore = |tmp: &Path, path: &Path| {
+        fs::rename(tmp, path).map_err(|e| format!("恢复失败，原文件保留在 {}，{e}", tmp.display()))
+    };
+    let data = match stage(dat) {
+        Ok(file) => file,
+        Err(e) => {
+            restore(&config, json)?;
+            return Err(e);
+        }
+    };
+    if let Err(e) = disable_startup() {
+        restore(&data, dat).and(restore(&config, json))?;
+        return Err(e);
+    }
+    data.close().and(config.close())?;
+    Ok(())
+}
+
 pub fn init(
     tray: &AppTray,
     capture: &Capture,
     pins: Rc<crate::pin::Manager>,
+    #[cfg(any(windows, target_os = "linux"))] identity: kvm::identity::Identity,
 ) -> Result<Rc<Manager>> {
     let (path, config) = load()?;
     crate::ocr::set_threads(config.ocr_threads);
     pins.set_history_limit(config.pin_history.into())?;
+    crate::storage::watch(path.clone())?;
+    crate::storage::watch(pins.index_path())?;
     let manager = create_manager(tray.as_weak(), capture.as_weak(), pins, path, config)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    kvm::init(&manager, &identity);
     bind_app(tray, capture, manager)
 }
 
@@ -633,13 +700,17 @@ fn create_manager(
     config: Config,
 ) -> Result<Rc<Manager>> {
     let manager = Rc::new(Manager {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         kvm: RefCell::default(),
+        #[cfg(any(windows, target_os = "linux"))]
+        audio_endpoints: RefCell::default(),
         #[cfg(windows)]
         helper: RefCell::default(),
         #[cfg(windows)]
+        helper_failed: Cell::default(),
+        #[cfg(any(windows, target_os = "linux"))]
         tray: _tray,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         listener: RefCell::default(),
         pins,
         zone: Default::default(),
@@ -651,7 +722,7 @@ fn create_manager(
         recording: RefCell::default(),
         mods: Cell::default(),
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     OWNER.set(Rc::downgrade(&manager));
     Ok(manager)
 }
@@ -666,11 +737,6 @@ fn bind_app(tray: &AppTray, capture: &Capture, manager: Rc<Manager>) -> Result<R
             let register = ui.as_ref().is_none_or(|w| w.get_editing() < 0);
             m.sync_input(ui.as_ref(), register);
         });
-    }
-    #[cfg(windows)]
-    match data::Data::load() {
-        Ok(data) => kvm::init(&manager, &data.kvm),
-        Err(e) => notify("读取本机数据失败，未开启键鼠共享", &e.to_string()),
     }
     manager.apply(true);
     let conflicts = manager.conflicts(None);
@@ -687,7 +753,23 @@ fn bind_app(tray: &AppTray, capture: &Capture, manager: Rc<Manager>) -> Result<R
         let mut pointer_moved = false;
         ui.window().on_winit_window_event(move |window, event| {
             if matches!(event, WindowEvent::CursorEntered { .. }) {
+                #[cfg(target_os = "linux")]
+                window.with_winit_window(crate::platform::display::focus_mapped);
+                #[cfg(not(target_os = "linux"))]
                 focus_window(window);
+            }
+            #[cfg(target_os = "linux")]
+            if let WindowEvent::ScaleFactorChanged {
+                inner_size_writer, ..
+            } = event
+                && let Some(ui) = weak.upgrade()
+            {
+                let size = ui.get_snapshot().size();
+                if size.width > 0 && size.height > 0 {
+                    let _ = inner_size_writer
+                        .clone()
+                        .request_inner_size(winit::dpi::PhysicalSize::new(size.width, size.height));
+                }
             }
             if local.precision_move(window, event) {
                 return EventResult::PreventDefault;
@@ -702,15 +784,8 @@ fn bind_app(tray: &AppTray, capture: &Capture, manager: Rc<Manager>) -> Result<R
                     if let Some(ui) = weak.upgrade()
                         && ui.get_active_tool() == 0
                         && (ui.get_show_guides() || (!ui.get_quick() && ui.get_show_magnifier()))
-                        && let Some(Ok(hwnd)) = window.with_winit_window(crate::utils::win32_handle)
                     {
-                        unsafe {
-                            windows_sys::Win32::Graphics::Gdi::InvalidateRect(
-                                hwnd.0,
-                                std::ptr::null(),
-                                0,
-                            );
-                        }
+                        window.with_winit_window(crate::platform::invalidate);
                     }
                 }
                 _ => {}
@@ -737,14 +812,33 @@ fn bind_app(tray: &AppTray, capture: &Capture, manager: Rc<Manager>) -> Result<R
     let m = manager.clone();
     let weak = tray.as_weak();
     tray.on_hotkey(move |id, down| {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if down && id as u32 == keys::kvm_exit().id() && m.kvm.borrow().is_some() {
             return kvm::stop(&m, "");
         }
         let Some(i) = m.keys.borrow_mut().pressed(id as u32, down) else {
             return;
         };
-        #[cfg(windows)]
+        // X11 已抓取的组合键由热键线程送回编辑框，不必在编辑前后逐项注销、注册。
+        #[cfg(target_os = "linux")]
+        if let Some(ui) = m.window.borrow().upgrade()
+            && ui.get_editing() >= 0
+        {
+            let name = {
+                let c = m.config.borrow();
+                c.shortcuts
+                    .get(i)
+                    .unwrap_or_else(|| &c.hotkeys[i - SHORTCUTS.len()].sign)
+                    .clone()
+            };
+            if name == "Esc" {
+                m.cancel_edit(&ui);
+            } else {
+                m.finish_edit(&ui, Ok(Some(name)));
+            }
+            return;
+        }
+        #[cfg(any(windows, target_os = "linux"))]
         if i >= SHORTCUTS.len() {
             let action = m.config.borrow().hotkeys[i - SHORTCUTS.len()].clone();
             return crate::mouse::native::hotkey(
@@ -757,22 +851,25 @@ fn bind_app(tray: &AppTray, capture: &Capture, manager: Rc<Manager>) -> Result<R
         }
     });
     let m = manager.clone();
+    #[cfg(not(target_os = "linux"))]
     let last = Cell::new(None::<std::time::Instant>);
     let icon = tray.as_weak();
     tray.on_tray_click(move || {
-        #[cfg(windows)]
-        let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
-        #[cfg(not(windows))]
-        let ms = 500u32;
-        let now = std::time::Instant::now();
-        if last
-            .replace(Some(now))
-            .is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(ms.into()))
+        // Linux 托盘宿主已经将双击合并成一次 StatusNotifierItem.Activate。
+        #[cfg(not(target_os = "linux"))]
         {
-            last.take();
-            if let Some(tray) = icon.upgrade() {
-                tray.invoke_settings_request();
+            let ms = crate::platform::double_click_ms();
+            let now = std::time::Instant::now();
+            if last
+                .replace(Some(now))
+                .is_none_or(|t| now.duration_since(t) > std::time::Duration::from_millis(ms.into()))
+            {
+                return;
             }
+            last.take();
+        }
+        if let Some(tray) = icon.upgrade() {
+            tray.invoke_settings_request();
         }
     });
     tray.on_settings_request(move || notify_error("打开设置失败", m.open()));
@@ -780,7 +877,7 @@ fn bind_app(tray: &AppTray, capture: &Capture, manager: Rc<Manager>) -> Result<R
 }
 
 fn builtin(tray: &AppTray, index: usize) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _lock = kvm::ScreenLock::acquire();
     match index {
         0 => tray.invoke_capture(false),
@@ -818,8 +915,12 @@ impl Manager {
         #[cfg(not(windows))]
         let remote = false;
         if !remote {
+            #[cfg(target_os = "linux")]
+            if let Some(ui) = self.capture.upgrade() {
+                crate::mouse::native::set_color(ui.global::<Theme>().get_accent().color());
+            }
             let c = self.config.borrow();
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             self.apply_gestures(&c.mouse);
             if register {
                 self.keys.borrow_mut().register(&c, ui.is_some());
@@ -855,12 +956,21 @@ impl Manager {
         if let Some(capture) = capture {
             capture.set_show_guides(c.guides);
             capture.set_show_magnifier(c.magnifier);
-            capture.set_snap_mode(if cfg!(windows) { c.snap.into() } else { 2 });
+            capture.set_snap_mode(if cfg!(any(windows, target_os = "linux")) {
+                c.snap.into()
+            } else {
+                2
+            });
             capture.set_scroll_level(c.scroll_level.into());
             capture.set_scroll_limit(c.scroll_limit.into());
             capture.set_scroll_preview_fps(c.scroll_preview_fps.into());
         }
-        if let Some(ui) = ui {
+        self.refresh_settings(resize_ratio);
+    }
+
+    fn refresh_settings(&self, resize_ratio: Option<f32>) {
+        if let Some(ui) = self.window.borrow().upgrade() {
+            let c = self.config.borrow();
             if let Some(ratio) = resize_ratio {
                 resize_settings(&ui, ratio);
             }
@@ -915,7 +1025,7 @@ impl Manager {
             next.validate_keys()?;
         }
         let register = keys_changed
-            || edited.is_some()
+            || (edited.is_some() && !cfg!(target_os = "linux"))
             || next.admin != old.admin
             || next.mouse.zone_enabled != old.mouse.zone_enabled;
         let startup = next.autostart != old.autostart;
@@ -928,8 +1038,7 @@ impl Manager {
             }
         })?;
         let limit = next.pin_history;
-        let enabling = next.admin && !old.admin;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let mouse_changed =
             next.mouse != old.mouse || next.mode != old.mode || next.accent != old.accent;
         drop(old);
@@ -939,21 +1048,15 @@ impl Manager {
             kvm::stop(self, "增强权限兼容已关闭");
         }
         self.apply(register);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if !register && mouse_changed {
             self.sync_input(None, false);
-        }
-        if enabling && !self.config.borrow().admin {
-            self.config.borrow().write(&self.path)?;
         }
         self.pins.set_history_limit(limit.into())?;
         if register {
             let taken = self.conflicts(edited);
             if !taken.is_empty() {
-                self.message(
-                    "快捷键已被占用",
-                    &format!("系统无法注册 {taken}。已保留设置，请解除占用或更换快捷键。"),
-                );
+                self.message("快捷键已被占用", &format!("{taken}\n设置已保留，请换键。"));
             }
         }
         Ok(())
@@ -1030,6 +1133,7 @@ impl Manager {
         ui.set_ui_sizes(ModelRc::from(UI_SCALES.map(|n| format!("{n}%").into())));
         ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.set_windows_features(cfg!(windows));
+        ui.set_desktop_features(cfg!(any(windows, target_os = "linux")));
         let date = chrono::DateTime::from_timestamp(env!("BUILD_TIMESTAMP").parse()?, 0).unwrap();
         ui.set_build_date(
             date.with_timezone(&chrono::Local)
@@ -1037,6 +1141,17 @@ impl Manager {
                 .to_string()
                 .into(),
         );
+        // Linux 注册热键需要同步等待 X11 线程。打开设置时复用现有注册结果，
+        // 避免重建输入监听器并阻塞同一事件循环中的 KVM 穿屏。
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(capture) = self.capture.upgrade() {
+                ui.set_shortcuts(capture.get_shortcuts());
+            }
+            ui.set_conflicts(ModelRc::from(self.keys.borrow().conflicts.as_slice()));
+            self.refresh_settings(None);
+        }
+        #[cfg(not(target_os = "linux"))]
         self.apply(true);
 
         let m = self.clone();
@@ -1074,6 +1189,29 @@ impl Manager {
                 m.message("配置操作失败", &e.to_string());
             }
         });
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let parent = ui.as_weak();
+            let path = self.path.clone();
+            ui.on_clear_data(move || {
+                let Some(ui) = parent.upgrade() else { return };
+                let path = path.clone();
+                prompt(
+                    Some(&ui),
+                    "清除配置、本机身份和配对？",
+                    "将关闭自启。清除后无法恢复，请先备份。",
+                    "清除并退出",
+                    true,
+                    move || {
+                        CLEAR_ON_EXIT.set(Some(path));
+                        if slint::quit_event_loop().is_err() {
+                            CLEAR_ON_EXIT.take();
+                            notify("清除失败", "无法退出程序，未清除数据");
+                        }
+                    },
+                );
+            });
+        }
         let pins = self.pins.clone();
         let parent = ui.as_weak();
         ui.on_clear_history(move || pins.confirm_clear(parent.upgrade().as_ref()));
@@ -1084,7 +1222,7 @@ impl Manager {
             prompt(
                 weak.upgrade().as_ref(),
                 "恢复快捷键",
-                "确定恢复软件快捷键？自定义全局热键不受影响。",
+                "恢复默认值？全局热键不变。",
                 "恢复默认值",
                 false,
                 move || {
@@ -1097,15 +1235,16 @@ impl Manager {
             );
         });
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         crate::update::bind(&ui);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         kvm::bind(&ui);
         self.bind_editor(&ui);
         crate::ocr::models::bind(&ui);
         self.bind_gestures(&ui);
         slint::spawn_local(async move {
-            notify_error("打开设置失败", show_window(&ui).await);
+            let result = show_window(&ui).await.map(|_| focus_window(ui.window()));
+            notify_error("打开设置失败", result);
         })?;
         Ok(())
     }
@@ -1115,6 +1254,7 @@ impl Manager {
             d.set_pending("".into());
         }
         ui.set_editing(-1);
+        #[cfg(not(target_os = "linux"))]
         self.sync_input(Some(ui), true);
         gestures::refresh(ui, &self.config.borrow());
     }
@@ -1151,6 +1291,7 @@ impl Manager {
             self.save(c, Some(index))
         });
         if let Err(e) = result {
+            #[cfg(not(target_os = "linux"))]
             self.sync_input(Some(ui), true);
             self.message("无法设置快捷键", &e.to_string());
         }
@@ -1165,7 +1306,7 @@ impl Manager {
                 ui.invoke_edit(SHORTCUTS.len() as i32);
             }
         });
-        self.listen_for_keys(d.window(), true);
+        self.bind_window_events(d.window(), true);
     }
 
     fn pending(&self, ui: &Settings) {
@@ -1187,6 +1328,7 @@ impl Manager {
             if let Some(ui) = m.window.borrow().upgrade() {
                 #[cfg(target_os = "windows")]
                 EDITOR.with(|editor| editor.replace(Rc::downgrade(&m)));
+                #[cfg(not(target_os = "linux"))]
                 m.keys.borrow_mut().suspend();
                 #[cfg(windows)]
                 m.suspend_helper();
@@ -1194,20 +1336,21 @@ impl Manager {
                 m.pending(&ui);
             }
         });
-        self.listen_for_keys(ui.window(), false);
+        self.bind_window_events(ui.window(), false);
         let m = self.clone();
         ui.window().on_close_requested(move || {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             kvm::settings_closed(&m);
-            let ui = m.window.take().upgrade();
-            if ui.is_some_and(|w| w.get_editing() >= 0) {
+            let _ui = m.window.take();
+            #[cfg(not(target_os = "linux"))]
+            if _ui.upgrade().is_some_and(|w| w.get_editing() >= 0) {
                 m.sync_input(None, true);
             }
             slint::CloseRequestResponse::HideWindow
         });
     }
 
-    fn listen_for_keys(self: &Rc<Self>, window: &slint::Window, dialog: bool) {
+    fn bind_window_events(self: &Rc<Self>, window: &slint::Window, dialog: bool) {
         let m = self.clone();
         window.on_winit_window_event(move |_, event| {
             let Some(ui) = m.window.borrow().upgrade() else {
@@ -1279,71 +1422,6 @@ pub fn editor_key(key: PhysicalKey) {
     if ui.get_editing() >= 0 && window.with_winit_window(|w| w.has_focus()) == Some(true) {
         m.edit_key(&ui, key);
     }
-}
-
-#[cfg(target_os = "windows")]
-fn set_autostart(enabled: bool) -> Result<()> {
-    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
-    let (run, _) = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
-    if enabled {
-        run.set_value(
-            "ZhuoQue.Desktop",
-            &format!("\"{}\"", std::env::current_exe()?.display()),
-        )?;
-    } else if let Err(e) = run.delete_value("ZhuoQue.Desktop")
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e.into());
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn set_autostart(enabled: bool) -> Result<()> {
-    let home = PathBuf::from(std::env::var_os("HOME").ok_or("无法获取用户目录")?);
-    let exe = std::env::current_exe()?.display().to_string();
-    #[cfg(target_os = "linux")]
-    let (file, content) = {
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".config"));
-        let exe = exe
-            .replace('\\', r"\\\\")
-            .replace('"', r#"\\""#)
-            .replace('%', "%%")
-            .replace('$', r"\\$")
-            .replace('`', r"\\`");
-        (
-            config.join("autostart/ZhuoQue.desktop"),
-            format!("[Desktop Entry]\nType=Application\nName=ZhuoQue\nExec=\"{exe}\"\n"),
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let (file, content) = {
-        let exe = exe
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        (
-            home.join("Library/LaunchAgents/ZhuoQue.Desktop.plist"),
-            format!(
-                r#"<plist version="1.0"><dict><key>Label</key><string>ZhuoQue.Desktop</string>
-         <key>ProgramArguments</key><array><string>{exe}</string></array>
-         <key>RunAtLoad</key><true/></dict></plist>"#
-            ),
-        )
-    };
-    if enabled {
-        fs::create_dir_all(file.parent().ok_or("无法获取自启目录")?)?;
-        fs::write(file, content)?;
-    } else if let Err(e) = fs::remove_file(file)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e.into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

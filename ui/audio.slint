@@ -34,7 +34,6 @@ export component AudioRecorder inherits Window {
     in-out property <bool> system-audio: true;
     in-out property <bool> microphone;
     callback action(int);
-    callback move-window();
     callback resize(length, length);
     changed panel-width => { root.resize(root.panel-width, root.height); }
     pure function pad(n: int) -> string { return (n < 10 ? "0" : "") + n; }
@@ -44,13 +43,7 @@ export component AudioRecorder inherits Window {
 
     ToolPanel {
         border-radius: root.compact ? 8px : 12px;
-        TouchArea {
-            pointer-event(e) => {
-                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
-                    root.move-window();
-                }
-            }
-        }
+        WindowMoveArea {}
 
         // 常规模式从左到右，简约模式从下到上。
         meter := Rectangle {

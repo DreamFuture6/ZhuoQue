@@ -68,7 +68,7 @@ fn normalize(name: &str) -> Result<String> {
         .parse::<HotKey>()
         .map_err(|_| format!("无效的快捷键「{name}」"))?;
     if key.mods.contains(Modifiers::SUPER) {
-        return Err("组合键仅支持 Ctrl、Shift 和 Alt".into());
+        return Err("仅支持 Ctrl、Shift、Alt".into());
     }
     Ok(label(key))
 }
@@ -78,7 +78,7 @@ impl super::Config {
         let mut missing = Vec::new();
         let mut used =
             std::collections::HashSet::with_capacity(SHORTCUTS.len() + self.hotkeys.len());
-        let duplicate = |key: &str| format!("快捷键「{key}」已用于其他操作，请换一个组合。");
+        let duplicate = |key: &str| format!("快捷键「{key}」重复");
         for (i, key) in self.shortcuts.iter_mut().enumerate() {
             if i >= ZONE && key.is_empty() {
                 missing.push((i, key));
@@ -140,12 +140,34 @@ pub fn input(code: PhysicalKey, state: ModifiersState) -> Result<Option<String>>
         return Ok(None);
     }
     if state.super_key() {
-        return Err("组合键仅支持 Ctrl、Shift 和 Alt".into());
+        return Err("仅支持 Ctrl、Shift、Alt".into());
     }
+    Ok(Some(label(hotkey(code, modifiers(state))?)))
+}
+
+fn hotkey(code: KeyCode, mods: Modifiers) -> Result<HotKey> {
     let key = format!("{code:?}")
         .parse::<HotKey>()
         .map_err(|_| "不支持这个按键，请换一个键。")?;
-    Ok(Some(label(HotKey::new(Some(modifiers(state)), key.key))))
+    Ok(HotKey::new(Some(mods), key.key))
+}
+
+// KVM 接收线程只匹配本进程已成功注册的全局组合，编辑期间同步清空。
+#[cfg(windows)]
+pub(super) static REGISTERED: std::sync::Mutex<Vec<HotKey>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+pub(super) fn remote_hotkey(scan: u16, held: u8) -> Option<HotKey> {
+    use slint::winit_030::winit::platform::scancode::PhysicalKeyExtScancode;
+    let PhysicalKey::Code(code) = PhysicalKey::from_scancode(scan.into()) else {
+        return None;
+    };
+    let mut mods = Modifiers::empty();
+    mods.set(Modifiers::SHIFT, held & 3 != 0);
+    mods.set(Modifiers::CONTROL, held & 12 != 0);
+    mods.set(Modifiers::ALT, held & 48 != 0);
+    mods.set(Modifiers::SUPER, held & 192 != 0);
+    hotkey(code, mods).ok()
 }
 
 pub struct Bindings {
@@ -154,7 +176,7 @@ pub struct Bindings {
     pub conflicts: Vec<bool>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn kvm_exit() -> HotKey {
     HotKey::new(
         Some(Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT),
@@ -163,12 +185,12 @@ pub(super) fn kvm_exit() -> HotKey {
 }
 
 impl Bindings {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn kvm_shortcut(&self, enabled: bool) -> Result<()> {
         if enabled {
             self.manager
                 .register(kvm_exit())
-                .map_err(|_| "退出快捷键 Shift+Ctrl+Alt+Q 已被占用")?;
+                .map_err(|_| "Shift+Ctrl+Alt+Q 已占用")?;
         } else {
             self.manager.unregister(kvm_exit())?;
         }
@@ -184,6 +206,10 @@ impl Bindings {
     }
 
     pub fn suspend(&mut self) {
+        #[cfg(windows)]
+        if !self.registered.is_empty() {
+            REGISTERED.lock().unwrap().clear();
+        }
         for (key, _, _) in self.registered.drain(..) {
             let _ = self.manager.unregister(key);
         }
@@ -194,13 +220,17 @@ impl Bindings {
         self.conflicts
             .resize(SHORTCUTS.len() + c.hotkeys.len(), false);
         self.conflicts.fill(false);
-        let names = c.shortcuts.iter().map(Some).chain(
-            c.hotkeys
+        let names =
+            c.shortcuts
                 .iter()
-                .map(|a| (cfg!(windows) && a.enabled).then_some(&a.sign)),
-        );
+                .map(Some)
+                .chain(c.hotkeys.iter().map(|a| {
+                    (cfg!(any(windows, target_os = "linux")) && a.enabled).then_some(&a.sign)
+                }));
         for (i, name) in names.enumerate() {
-            if i == ZONE && !c.mouse.zone_enabled || i == AUDIO && !cfg!(windows) {
+            if i == ZONE && !c.mouse.zone_enabled
+                || i == AUDIO && !cfg!(any(windows, target_os = "linux"))
+            {
                 continue;
             }
             let local = (GLOBAL..ZONE).contains(&i);
@@ -220,6 +250,11 @@ impl Bindings {
                 Err(_) => self.conflicts[i] = true,
             }
         }
+        #[cfg(windows)]
+        REGISTERED
+            .lock()
+            .unwrap()
+            .extend(self.registered.iter().map(|r| r.0));
     }
 
     pub fn pressed(&mut self, id: u32, down: bool) -> Option<usize> {

@@ -3,7 +3,8 @@ use super::{Bindings, Config, Manager, SHORTCUTS, kvm};
 use crate::{
     AppTray, Result, Theme,
     mouse::native::{self, Host, Input, Listener},
-    utils::{notify, wide_path},
+    platform::wide_path,
+    utils::notify,
 };
 use serde::{Deserialize, Serialize};
 use slint::ComponentHandle;
@@ -180,6 +181,8 @@ impl Helper {
             });
         })?;
         helper.request(Control::Suspend)?;
+        // 辅助进程已持有数据文件的只读共享句柄，由它独占提交配对变更。
+        crate::storage::release(&super::data::Data::path()?);
         if Selection::active() {
             send(helper.control.as_ref().unwrap(), Control::Selecting(true))?;
         }
@@ -204,6 +207,9 @@ impl Drop for Helper {
         // 等待辅助进程注销热键，再由主进程接管。
         unsafe {
             WaitForSingleObject(self.child.as_raw_handle(), 1000);
+        }
+        if let Err(_e) = super::data::Data::path().and_then(crate::storage::watch) {
+            debug_log!("接管本机数据保护失败：{_e}");
         }
     }
 }
@@ -234,11 +240,9 @@ impl Manager {
 
     pub(super) fn input_failed(&self, reason: &str) {
         self.stop_input();
-        self.config.borrow_mut().admin = false;
-        if let Some(ui) = self.window.borrow().upgrade() {
-            ui.set_admin(false);
-        }
-        notify("已恢复普通权限输入", reason);
+        // 保留用户的权限设置。本次运行暂用普通输入，手动重新开启时允许重试。
+        self.helper_failed.set(true);
+        notify("增强权限暂不可用，已恢复普通输入", reason);
     }
 
     pub(super) fn suspend_helper(&self) {
@@ -258,13 +262,17 @@ impl Manager {
             .capture
             .upgrade()
             .map(|ui| {
-                let c = ui.global::<Theme>().get_region_border();
+                let c = ui.global::<Theme>().get_accent().color();
                 u32::from_le_bytes([c.red(), c.green(), c.blue(), 0])
             })
             .unwrap_or_default();
         native::set_color(color);
         if !self.config.borrow().admin || unsafe { IsUserAnAdmin() != 0 } {
             self.helper.borrow_mut().take();
+            self.helper_failed.set(false);
+            return Ok(false);
+        }
+        if self.helper_failed.get() {
             return Ok(false);
         }
         let start = self.helper.borrow().is_none();
@@ -372,6 +380,7 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let control = PipeReader::from(endpoint()?);
     let out = Output(Rc::new(PipeWriter::from(endpoint()?)));
     drop(parent);
+    crate::storage::watch(super::data::Data::path()?)?;
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -471,11 +480,15 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
                             if !config.admin {
                                 break;
                             }
-                            if current.is_none()
-                                && super::data::Data::load()
-                                    .is_ok_and(|d| !d.kvm.sender && d.kvm.enabled)
-                            {
-                                kvm = Some(kvm::Worker::start(id, config.clone(), report.clone())?);
+                            if current.is_none() {
+                                let identity = super::data::Data::load()?.kvm;
+                                if !identity.sender && identity.enabled {
+                                    kvm = Some(kvm::Worker::start(
+                                        id,
+                                        config.clone(),
+                                        report.clone(),
+                                    )?);
+                                }
                             }
                             native::set_color(color);
                             let enqueue = post.clone();

@@ -14,6 +14,9 @@ use windows::Win32::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
+#[path = "stream.rs"]
+pub(crate) mod stream;
+
 pub(super) const RATE: u32 = 48_000;
 const FORMAT: WAVEFORMATEX = WAVEFORMATEX {
     wFormatTag: WAVE_FORMAT_PCM as u16,

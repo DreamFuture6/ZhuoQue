@@ -1,4 +1,8 @@
 #[cfg(windows)]
+#[path = "platform/windows/mouse/mod.rs"]
+pub mod native;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/mouse.rs"]
 pub mod native;
 pub mod recognizer;
 
@@ -15,6 +19,15 @@ pub struct Action {
     pub commands: Commands,
     #[serde(default = "crate::settings::default_action_enabled")]
     pub enabled: bool,
+}
+
+impl Action {
+    pub fn validate_gesture(&self) -> Result<()> {
+        if self.name.trim().is_empty() || !SIGNS.iter().any(|s| s.0 == self.sign) {
+            return Err("请填写名称并选择内置手势".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -111,21 +124,43 @@ impl Config {
             .find(|a| a.enabled && a.sign == sign)
     }
 
-    pub fn validate(&mut self) -> Result<()> {
+    // 与手势面板的数值项顺序一致，范围和步长同时用于编辑和导入。
+    pub fn gesture_options(&self) -> [(i32, std::ops::RangeInclusive<i32>, i32); 6] {
+        [
+            (self.width, 1..=10, 1),
+            (self.font, 8..=72, 1),
+            (self.offset, 0..=500, 10),
+            (self.timeout, 500..=2000, 100),
+            (self.distance, 1..=50, 1),
+            (self.sensitivity.into(), 0..=100, 1),
+        ]
+    }
+
+    pub fn validate_options(&self) -> Result<()> {
         if !(2..=10).contains(&self.zone_rows) || !(2..=10).contains(&self.zone_columns) {
             return Err("拖拽区行列数应为 2 到 10".into());
         }
-        if !(1..=10).contains(&self.width)
-            || !(8..=72).contains(&self.font)
-            || !(0..=500).contains(&self.offset)
-            || self.offset % 10 != 0
-            || !(500..=2000).contains(&self.timeout)
-            || self.timeout % 100 != 0
-            || !(1..=50).contains(&self.distance)
-            || self.sensitivity > 100
-        {
-            return Err("手势设置超出范围".into());
+        for (value, range, step) in self.gesture_options() {
+            if !range.contains(&value) || value % step != 0 {
+                return Err("手势设置超出范围".into());
+            }
         }
+        Ok(())
+    }
+
+    pub fn validate_groups(&self) -> Result<()> {
+        let mut names = std::collections::HashSet::with_capacity(self.groups.len());
+        for g in &self.groups {
+            if g.name.trim().is_empty() || !names.insert(g.name.to_ascii_lowercase()) {
+                return Err("分组名称不能为空或重复".into());
+            }
+        }
+        Ok(())
+    }
+
+    // 读取文件时校验并迁移全部指令，编辑器只校验正在修改的部分。
+    pub fn validate(&mut self) -> Result<()> {
+        self.validate_options()?;
         for (i, trigger) in self.triggers.iter_mut().enumerate() {
             if trigger.actions.len() != if i < 4 { 3 } else { 1 } {
                 return Err("边缘或触发角指令数量无效".into());
@@ -136,24 +171,11 @@ impl Config {
                 }
             }
         }
-        for (i, g) in self.groups.iter().enumerate() {
-            if g.name.trim().is_empty()
-                || self.groups[..i]
-                    .iter()
-                    .any(|old| old.name.eq_ignore_ascii_case(&g.name))
-            {
-                return Err("分组名称不能为空或重复".into());
-            }
-        }
-        for list in
-            std::iter::once(&mut self.global).chain(self.groups.iter_mut().map(|g| &mut g.actions))
-        {
-            for action in list {
-                if action.name.trim().is_empty() || !SIGNS.iter().any(|s| s.0 == action.sign) {
-                    return Err("请填写名称并选择内置手势".into());
-                }
-                validate_commands(&mut action.commands)?;
-            }
+        self.validate_groups()?;
+        let grouped = self.groups.iter_mut().flat_map(|g| &mut g.actions);
+        for action in self.global.iter_mut().chain(grouped) {
+            action.validate_gesture()?;
+            validate_commands(&mut action.commands)?;
         }
         Ok(())
     }
@@ -163,12 +185,12 @@ impl Config {
 pub const OPS: &[(&str, &str, &str)] = &[
     ("SendKeys", "发送快捷键", "Ctrl+C"),
     ("Window", "窗口操作", "Maximize"),
-    ("Delay", "等待毫秒", "200"),
     ("Internal", "应用操作", "Capture"),
     ("System", "电脑系统", "VolumeUp"),
     ("Execute", "打开程序", "calc.exe"),
     ("OpenUrl", "打开网址", ""),
     ("Text", "输入文字", ""),
+    ("Delay", "等待毫秒", "200"),
 ];
 
 pub fn choices(op: &str) -> &'static [(&'static str, &'static str)] {
@@ -189,6 +211,7 @@ pub fn choices(op: &str) -> &'static [(&'static str, &'static str)] {
             ("Mute", "静音切换"),
             ("BrightnessUp", "亮度加"),
             ("BrightnessDown", "亮度减"),
+            ("Explorer", "打开资源管理器"),
             ("Lock", "锁定"),
             ("Sleep", "睡眠"),
             ("Shutdown", "关机"),
@@ -197,6 +220,7 @@ pub fn choices(op: &str) -> &'static [(&'static str, &'static str)] {
         "Internal" => &[
             ("Capture", "截图"),
             ("OCR", "文字识别"),
+            ("Audio", "录音"),
             ("Reopen", "恢复上次关闭的贴图"),
             ("CloseAll", "关闭所有贴图"),
             ("Settings", "打开配置"),
@@ -207,13 +231,8 @@ pub fn choices(op: &str) -> &'static [(&'static str, &'static str)] {
 }
 
 pub fn parse(raw: &str) -> Result<Commands> {
-    let data: Vec<Vec<serde_json::Value>> = serde_json::from_str(raw).map_err(|e| {
-        format!(
-            "第 {} 行第 {} 列格式有误，请使用嵌套的 JSON 数组",
-            e.line(),
-            e.column()
-        )
-    })?;
+    let data: Vec<Vec<serde_json::Value>> = serde_json::from_str(raw)
+        .map_err(|e| format!("第{}行第{}列需嵌套 JSON 数组", e.line(), e.column()))?;
     let mut commands = Vec::new();
     for row in data {
         let mut args = Vec::new();
@@ -259,17 +278,16 @@ pub fn validate_commands(commands: &mut Commands) -> Result<()> {
         }
         let options = choices(op);
         if !options.is_empty() && !options.iter().any(|p| p.0 == arg) {
-            let values = options.iter().map(|p| p.0).collect::<Vec<_>>().join("、");
-            return Err(format!("第 {n} 条：{op} 参数可选 {values}").into());
+            return Err(format!("第 {n} 条指令的参数无效").into());
         }
         let err = match op.as_str() {
-            "SendKeys" if keys(arg).is_none() => "无法识别快捷键，例如 Ctrl+Shift+T",
+            "SendKeys" if keys(arg).is_none() => "快捷键无效，如 Ctrl+T",
             // 兼容旧版“打开程序或网址”，带启动参数的指令保持原样。
             "Execute" if rest.is_empty() && is_web_url(arg) => {
                 *op = "OpenUrl".into();
                 continue;
             }
-            "OpenUrl" if !is_web_url(arg) => "请输入完整的 http:// 或 https:// 网址",
+            "OpenUrl" if !is_web_url(arg) => "请输入 HTTP(S) 网址",
             "Delay" if arg.parse::<u32>().is_err() => "等待时间为非负整数（毫秒）",
             _ if !OPS.iter().any(|x| x.0 == op) => "未知指令",
             _ => continue,

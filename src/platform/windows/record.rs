@@ -3,9 +3,12 @@
  * ================================= */
 
 use crate::Result;
-use crate::utils::WinRt;
+use crate::platform::{WinRt, win32_handle};
+use slint::winit_030::WinitWindowAccessor;
+use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
 
 pub mod audio;
+pub(crate) use audio::stream;
 mod color;
 pub(crate) mod hdr;
 
@@ -43,36 +46,24 @@ use windows::{
     core::{GUID, HSTRING, Interface, PCWSTR, factory},
 };
 
-pub const RUNNING: u8 = 0;
-pub const PAUSED: u8 = 1;
-pub const STOPPED: u8 = 2;
-pub const CANCELLED: u8 = 3;
+pub(crate) fn show_window(ui: &impl slint::ComponentHandle, through: bool) -> Result<()> {
+    ui.show()?;
+    ui.window()
+        .with_winit_window(|w| -> Result<()> {
+            w.set_cursor_hittest(!through)?;
 
-#[derive(Clone, Copy)]
-pub struct Spec {
-    // 显示器左上角的物理坐标
-    pub origin: (i32, i32),
+            let hwnd = win32_handle(w)?;
 
-    // 原始显示器物理像素尺寸
-    pub screen: (u32, u32),
+            unsafe {
+                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
+            }
 
-    // 相对于显示器的物理像素选区
-    pub crop: [u32; 4],
-
-    pub fps: u32,
-    pub system_audio: bool,
-    pub microphone: bool,
+            Ok(())
+        })
+        .ok_or("录屏窗口尚未就绪")?
 }
 
-impl Spec {
-    pub fn width(&self) -> u32 {
-        self.crop[2] - self.crop[0]
-    }
-
-    pub fn height(&self) -> u32 {
-        self.crop[3] - self.crop[1]
-    }
-}
+pub(crate) use crate::platform::media::*;
 
 // 由本次录屏持有，采集、预览和导出全部结束后关闭。
 pub struct MfPlatform;
@@ -149,7 +140,7 @@ impl Desktop {
         cursor: bool,
     ) -> Result<Self> {
         if !GraphicsCaptureSession::IsSupported()? {
-            return Err("当前系统不支持 Windows Graphics Capture".into());
+            return Err("系统不支持 Windows 屏幕捕获".into());
         }
 
         let dxgi: IDXGIDevice = device.cast()?;
@@ -539,7 +530,7 @@ impl Encoder {
 
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
 
-            let manager = manager.ok_or("无法创建 DXGI Device Manager")?;
+            let manager = manager.ok_or("无法创建 DXGI 设备管理器")?;
 
             manager.ResetDevice(device, token)?;
 
@@ -947,7 +938,7 @@ fn transcode(
 
 pub mod player {
     use crate::Result;
-    use crate::utils::WinRt;
+    use crate::platform::WinRt;
 
     use std::{
         path::Path,
@@ -961,10 +952,7 @@ pub mod player {
         Win32::{
             Foundation::{HWND, RECT},
             Media::MediaFoundation::*,
-            System::{
-                Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
-                WinRT::RO_INIT_SINGLETHREADED,
-            },
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
             UI::WindowsAndMessaging::*,
         },
         core::{BSTR, Interface, implement, w},
@@ -1010,7 +998,7 @@ pub mod player {
 
     impl Player {
         pub fn new(parent: HWND, path: &Path, crop: [u32; 4]) -> Result<Self> {
-            let runtime = WinRt::new(RO_INIT_SINGLETHREADED)?;
+            let runtime = WinRt::ui()?;
             let [left, top, right, bottom] = crop;
             let width = (right - left) as i32;
             let height = (bottom - top) as i32;
@@ -1148,5 +1136,5 @@ pub mod player {
 }
 
 #[cfg(test)]
-#[path = "record_native/tests/record_native.rs"]
+#[path = "record/tests/record_native.rs"]
 mod tests;

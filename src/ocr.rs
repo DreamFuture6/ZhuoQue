@@ -63,8 +63,9 @@ impl ModelCache {
 }
 
 fn load(dir: &std::path::Path, threads: usize) -> Result<Engine> {
-    let dict = std::fs::read_to_string(dir.join("dict.txt"))
-        .map_err(|e| format!("无法读取 {} 中的 dict.txt：{e}", dir.display()))?;
+    let path = dir.join("dict.txt");
+    let dict =
+        std::fs::read_to_string(&path).map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
     Ok(Engine::open(
         &dir.join("small/det.onnx"),
         &dir.join("small/rec.onnx"),
@@ -176,14 +177,14 @@ pub fn open(
 
     // 只在显示期间保留窗口，关闭回调不持有窗口自身。
     let owner = Rc::downgrade(window);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let selection = std::cell::Cell::new(Some(settings::input::Selection::begin()));
     ui.window().on_close_requested(move || {
         models::cancel_wait();
         if let Some(window) = owner.upgrade() {
             window.take();
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         selection.take();
         slint::CloseRequestResponse::HideWindow
     });
@@ -199,8 +200,14 @@ pub fn open(
                 ui.window().set_position(origin);
                 ui.window().set_size(size);
                 #[cfg(target_os = "windows")]
-                crate::utils::prepare_tool_window(&window);
-                ui.show()?;
+                crate::platform::prepare_tool_window(&window);
+                #[cfg(target_os = "linux")]
+                crate::platform::display::prepare_overlay(&window)
+                    .map_err(|e| slint::PlatformError::Other(e.to_string()))?;
+                crate::platform::show_tool(&ui)?;
+                #[cfg(target_os = "linux")]
+                crate::platform::display::focus_mapped(&window);
+                #[cfg(not(target_os = "linux"))]
                 window.focus_window();
                 Ok(())
             });

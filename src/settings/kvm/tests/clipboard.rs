@@ -1,6 +1,7 @@
 use super::super::link::tests::clipboard_pair;
 use super::*;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{S_FALSE, S_OK},
     System::{
@@ -119,11 +120,7 @@ fn encrypted_star_pulls_only_requested_blocks_and_never_echoes() -> Result<()> {
     fs::create_dir_all(folder.join("空文件夹"))?;
     let bytes: Vec<_> = (0..BLOCK * 4 + 11).map(|n| (n % 251) as u8).collect();
     fs::write(folder.join("测试.bin"), &bytes)?;
-    let mut files = Local {
-        sequence: 1,
-        files: vec![],
-        open: Mutex::default(),
-    };
+    let mut files = Local::default();
     let mut offer = Offer {
         id: 42,
         items: Vec::new(),
@@ -168,11 +165,21 @@ fn encrypted_star_pulls_only_requested_blocks_and_never_echoes() -> Result<()> {
     );
     assert!(at_right.read(request(42, 0, 0, 1), &mut [0]).is_err());
 
+    #[cfg(target_os = "linux")]
+    {
+        let (dir, urls) = ole::materialize(&at_right)?;
+        assert_eq!(urls.len(), 1);
+        assert_eq!(fs::read(dir.path().join("目录/测试.bin"))?, bytes);
+        assert!(dir.path().join("目录/空文件夹").is_dir());
+        assert!(files.open.lock().unwrap().is_none());
+    }
     // 真实 IDataObject 和 IStream，仅在进程内读取，不修改系统剪贴板。
+    #[cfg(windows)]
     unsafe {
         OleInitialize(None)?;
         let object: IDataObject = ole::Data {
             source: at_right.clone(),
+            drag: None,
         }
         .into();
         let mut fmt = FORMATETC {
@@ -197,6 +204,15 @@ fn encrypted_star_pulls_only_requested_blocks_and_never_echoes() -> Result<()> {
         assert_eq!(stream.Read(all.as_mut_ptr().cast(), 10, Some(&mut n)), S_OK);
         assert_eq!(all[..10], bytes[bytes.len() - 10..]);
         ReleaseStgMedium(&mut data);
+        fmt.lindex = 0; // 资源管理器也会询问目录项的空流。
+        let mut folder = object.GetData(&fmt)?;
+        let stream = folder.u.pstm.as_ref().unwrap();
+        assert_eq!(
+            stream.Read(all.as_mut_ptr().cast(), 1, Some(&mut n)),
+            S_FALSE
+        );
+        assert_eq!(n, 0);
+        ReleaseStgMedium(&mut folder);
         fmt.lindex = 999;
         assert!(object.GetData(&fmt).is_err());
         drop(object);
@@ -215,13 +231,56 @@ fn encrypted_star_pulls_only_requested_blocks_and_never_echoes() -> Result<()> {
     assert!(right.0.incoming.lock().unwrap().is_none());
 
     left.0.current.lock().unwrap().take();
-    assert!(at_right.read(request(42, index, 0, 1), &mut [0]).is_err());
+    // 源机更新剪贴板后，已开始的传输仍可读完，不向其他设备开放旧清单。
+    at_right.read(request(42, index, 0, 1), &mut [0])?;
+    // 清单仍在，但源文件长度确实变化时必须拒绝，不能混入替换后的内容。
+    at_right.read(request(42, index, bytes.len() as u64 - 1, 1), &mut [0])?;
+    fs::write(folder.join("测试.bin"), b"changed")?;
+    assert_eq!(
+        at_right
+            .read(request(42, index, 0, 1), &mut [0])
+            .unwrap_err()
+            .to_string(),
+        "源文件已改变"
+    );
+    // 截图从被控端传出，OCR 文本从控制端传回。二进制中的零字节不能截断内容。
+    for (from, to, kind, bytes) in [
+        (&left, &center, Kind::Png, vec![0u8; BLOCK + 7]),
+        (
+            &center,
+            &left,
+            Kind::Text,
+            "桌雀\nOCR\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        ),
+    ] {
+        let offer = Offer {
+            id: 43,
+            items: vec![item(kind, "", bytes.len() as u64)],
+        };
+        let local = Local {
+            data: vec![bytes.clone()],
+            ..Default::default()
+        };
+        from.0
+            .publish(from.0.source(offer, Origin::Local(local)).unwrap())?;
+        let remote = receive(&to.0);
+        assert_eq!(remote.offer.items[0].kind, kind);
+        let mut data = vec![1; bytes.len()];
+        for (n, part) in data.chunks_mut(BLOCK).enumerate() {
+            remote.read(request(43, 0, (n * BLOCK) as u64, part.len() as u32), part)?;
+        }
+        assert_eq!(data, bytes);
+    }
     for p in [&a, &source, &b, &dest] {
         p.close();
     }
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 fn virtual_file_size_and_progress_do_not_require_body_or_disk_space() -> Result<()> {
     let size = (5u64 << 30) + 37;
@@ -234,7 +293,7 @@ fn virtual_file_size_and_progress_do_not_require_body_or_disk_space() -> Result<
         .unwrap();
     unsafe {
         OleInitialize(None)?;
-        let object: IDataObject = ole::Data { source }.into();
+        let object: IDataObject = ole::Data { source, drag: None }.into();
         let mut fmt = FORMATETC {
             cfFormat: RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) as u16,
             dwAspect: DVASPECT_CONTENT.0,

@@ -13,16 +13,17 @@ import {
 } from "settings-controls.slint";
 import { MousePanel, MouseSettings, Tabs, ActionList } from "mouse.slint";
 import { KvmPanel } from "kvm.slint";
-export { Kvm, KvmBar, KvmEdge, KvmTile, KvmDevice } from "kvm.slint";
+export { Kvm, KvmDeviceDialog, KvmBar, KvmEdge, KvmTile, KvmDevice } from "kvm.slint";
 export {
     MouseSettings,
     GestureIcon,
     ActionRowData,
     TargetApp,
     GestureDialog,
+    GestureHint,
     GroupDialog,
     Instruction,
-    GesturePrefs,
+    GestureOption,
 } from "mouse.slint";
 import { Theme } from "theme.slint";
 import { ToolCheckBox } from "controls.slint";
@@ -244,6 +245,7 @@ export component Settings inherits Window {
     in property <bool> guides;
     in property <bool> magnifier;
     in property <bool> windows-features;
+    in property <bool> desktop-features;
     in property <int> snap: 1;
     in property <int> scroll-level;
     in property <int> scroll-limit;
@@ -273,11 +275,12 @@ export component Settings inherits Window {
     in property <string> update-version;
     in property <int> update-progress: -1;
     callback transfer(bool);
+    callback clear-data();
 
     property <int> page: 0;
     property <int> key-tab;
     property <int> other-tab;
-    property <bool> kvm-page: root.windows-features && root.page == 4 && root.other-tab == 3;
+    property <bool> kvm-page: root.desktop-features && root.page == 4 && root.other-tab == 3;
     property <int> performance-tab;
     out property <int> action-kind: root.page == 3 ? 0 : root.page == 2 && root.key-tab == 1 ? 1 :
         root.page == 4 && root.other-tab > 0 && root.other-tab <= 2 ? 1 + root.other-tab : -1;
@@ -462,7 +465,6 @@ export component Settings inherits Window {
 
                     ComboRow {
                         title: "UI 大小";
-                        hint: "等比缩放设置窗口、工具窗口和工具栏";
                         input-width: 100 * Theme.unit;
                         options: root.ui-sizes;
                         value: root.ui-size;
@@ -471,13 +473,12 @@ export component Settings inherits Window {
 
                     ToggleRow {
                         title: "开机自启";
-                        hint: "登录系统时自动启动到托盘";
                         checked: root.autostart;
                         toggled(n) => { root.set-option(2, n); }
                     }
                     if root.windows-features: ToggleRow {
                         title: "增强权限兼容";
-                        hint: "允许手势和热键操作管理员窗口，拖拽区保持普通权限";
+                        hint: "保证程序在管理员权限窗口中功能正常";
                         checked: root.admin;
                         toggled(n) => { root.set-option(14, n); }
                     }
@@ -510,7 +511,7 @@ export component Settings inherits Window {
                         committed(n) => { root.set-option(7, n); }
                     }
 
-                    if root.windows-features: ComboRow {
+                    if root.desktop-features: ComboRow {
                         title: "智能吸附";
                         hint: "单击选中元素或窗口，拖动可自由框选";
                         options: ["元素", "窗口", "关闭"];
@@ -530,7 +531,7 @@ export component Settings inherits Window {
                     }
                 }
                 if root.page == 2 || root.page == 4: Tabs {
-                    items: root.page == 2 ? ["软件快捷键", "全局热键"] : root.windows-features
+                    items: root.page == 2 ? ["软件快捷键", "全局热键"] : root.desktop-features
                         ? ["拖拽区", "边缘滚动", "触发角", "软件 KVM"] : ["拖拽区", "边缘滚动", "触发角"];
                     current: root.page == 2 ? root.key-tab : root.other-tab;
                     selected(i) => {
@@ -560,7 +561,7 @@ export component Settings inherits Window {
                                 background: Theme.divider;
                             }
                         }
-                        if key-index != 14 || root.windows-features: ShortcutRow {
+                        if key-index != 14 || root.desktop-features: ShortcutRow {
                             title: root.actions[key-index];
                             editing: root.editing == key-index;
                             value: self.editing ? root.pending : root.shortcuts[key-index];
@@ -598,7 +599,7 @@ export component Settings inherits Window {
                         checked: root.zone-enabled;
                         toggled(n) => { root.set-option(10, n); }
                     }
-                    if root.windows-features: ToggleRow {
+                    if root.desktop-features: ToggleRow {
                         title: "快速唤起";
                         hint: "拖动文件时，通过快速来回晃动鼠标唤起拖拽区";
                         checked: root.zone-shake;
@@ -607,7 +608,6 @@ export component Settings inherits Window {
                     HorizontalLayout {
                         spacing: 12 * Theme.unit;
                         for name[i] in ["行数", "列数"]: NumberRow {
-                            height: 54 * Theme.unit;
                             horizontal-stretch: 1;
                             title: name;
                             minimum: 2;
@@ -617,8 +617,8 @@ export component Settings inherits Window {
                         }
                     }
                 }
-                if root.kvm-page && root.admin: KvmPanel { }
-                if root.kvm-page && !root.admin: SettingRow {
+                if root.kvm-page && (!root.windows-features || root.admin): KvmPanel { }
+                if root.kvm-page && root.windows-features && !root.admin: SettingRow {
                     title: "软件 KVM";
                     hint: "请先在通用中开启增强权限兼容";
                 }
@@ -709,6 +709,15 @@ export component Settings inherits Window {
                             clicked => { root.transfer(i == 1); }
                         }
                     }
+                    if root.desktop-features: SettingRow {
+                        title: "清除软件数据";
+                        hint: "删除配置、本机身份及 KVM 配对记录，操作不可撤销";
+                        ActionButton {
+                            text: "清除数据";
+                            danger: true;
+                            clicked => { root.clear-data(); }
+                        }
+                    }
                     Hint {
                         text: "配置保存在程序所在目录的 settings.json 中";
                     }
@@ -731,7 +740,7 @@ export component Settings inherits Window {
                     }
 
                     Label {
-                        text: "截图 · 贴图 · 长截图 · 录屏 · 录音 · 全局鼠标";
+                        text: "截图 · 贴图 · 长截图 · 录屏 · 录音 · 全局鼠标 · 软件KVM";
                         horizontal-alignment: center;
                     }
 

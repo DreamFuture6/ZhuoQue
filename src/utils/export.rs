@@ -1,4 +1,4 @@
-use super::Result;
+use crate::Result;
 use flate2::{Compression, write::ZlibEncoder};
 use image::{ImageFormat, RgbaImage, codecs::jpeg::JpegEncoder};
 use std::{
@@ -16,7 +16,7 @@ pub(crate) fn save_image_dialog(image: &RgbaImage) -> Result<()> {
         .add_filter("BMP 图片", &["bmp"])
         .add_filter("PDF 文档", &["pdf"])
         .set_file_name(format!("screenshot_{}", super::local_timestamp()));
-    let Some(mut path) = crate::settings::file_dialog(false, || dialog.save_file()) else {
+    let Some(mut path) = crate::platform::file_dialog(false, || dialog.save_file()) else {
         return Ok(());
     };
     // 部分平台不会自动添加扩展名。
@@ -36,7 +36,7 @@ fn save(image: &RgbaImage, path: &Path) -> Result<()> {
         Some("bmp") => image.write_to(&mut out, ImageFormat::Bmp)?,
         Some("jpg" | "jpeg") => JpegEncoder::new_with_quality(&mut out, 92).encode_image(image)?,
         Some("pdf") => write_pdf(image, &mut out)?,
-        _ => return Err("请选择 PNG、WebP、JPG、BMP 或 PDF 格式".into()),
+        _ => return Err("请从列表中选择导出格式".into()),
     }
     out.into_inner()?.persist(path)?;
     Ok(())

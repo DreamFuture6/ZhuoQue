@@ -1,5 +1,8 @@
 //! OLE 延迟呈现。只在剪贴板变化时唤醒，所有 COM 对象都在独立 STA 上创建。
-use super::{BLOCK, Hub, Item, Kind, Local, MAX_ITEMS, Offer, Origin, Request, Source};
+use super::drag;
+use super::{BLOCK, Hub, Item, Kind, Local, MAX_ITEMS, Offer, Origin, Source};
+#[path = "windows_drag.rs"]
+mod windows_drag;
 use crate::Result as AppResult;
 use std::{
     cell::Cell,
@@ -17,23 +20,27 @@ use windows::Win32::{
     System::{Com::*, DataExchange::*, Memory::*, Ole::*},
     UI::{
         Shell::{
-            CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT, FD_ATTRIBUTES,
-            FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW, SHCreateStdEnumFmtEtc,
+            CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT,
+            CFSTR_SHELLIDLIST, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE,
+            FILEDESCRIPTORW, IShellItemArray, SHCreateShellItemArrayFromDataObject,
+            SHCreateStdEnumFmtEtc, SIGDN_FILESYSPATH,
         },
         WindowsAndMessaging::*,
     },
 };
 use windows_core::{BOOL, HRESULT, Interface, Ref, Result, implement, w};
+pub(super) use windows_drag::{probe_drag, start_drag, wake_drag};
 use windows_sys::Win32::{
     System::{Ole::OleIsCurrentClipboard as is_current, Threading::GetCurrentThreadId},
     UI::Shell::DragQueryFileW,
 };
 
 struct Formats {
-    text: [(Kind, u16); 3],
+    data: [(Kind, u16); 5],
     group: u16,
     contents: u16,
     effect: u16,
+    shell: u16,
     marker: u16,
     exclude: u16,
     history: u16,
@@ -41,14 +48,17 @@ struct Formats {
 static FORMATS: LazyLock<Formats> = LazyLock::new(|| unsafe {
     let register = |s| RegisterClipboardFormatW(s) as u16;
     Formats {
-        text: [
+        data: [
             (Kind::Html, register(w!("HTML Format"))),
             (Kind::Rtf, register(w!("Rich Text Format"))),
             (Kind::Text, CF_UNICODETEXT.0),
+            (Kind::Png, register(w!("PNG"))),
+            (Kind::Dib, CF_DIBV5.0),
         ],
         group: register(CFSTR_FILEDESCRIPTORW),
         contents: register(CFSTR_FILECONTENTS),
         effect: register(CFSTR_PREFERREDDROPEFFECT),
+        shell: register(CFSTR_SHELLIDLIST),
         marker: register(w!("ZhuoQue.KVM.Clipboard.1")),
         exclude: register(w!("ExcludeClipboardContentFromMonitorProcessing")),
         history: register(w!("CanIncludeInClipboardHistory")),
@@ -60,7 +70,7 @@ fn available(format: u16) -> bool {
 }
 
 fn opened<T>(read: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
-    for _ in 0..6 {
+    for attempt in 1..=8 {
         if unsafe { OpenClipboard(None) }.is_ok() {
             let result = read();
             unsafe {
@@ -68,7 +78,7 @@ fn opened<T>(read: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
             }
             return result;
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5 * attempt));
     }
     Err("剪贴板正被占用".into())
 }
@@ -87,36 +97,106 @@ fn memory<T>(format: u16, read: impl FnOnce(&[u8]) -> AppResult<T>) -> AppResult
     }
 }
 
-pub(super) fn read_text(
-    sequence: u32,
-    item: &Item,
-    offset: usize,
-    buf: &mut [u8],
-) -> AppResult<()> {
+// 位图常比 PNG 大数十倍。只按粘贴请求读取，剪贴板已更新时禁止跨次读取。
+pub(super) fn read_dib(sequence: u32, offset: usize, buf: &mut [u8]) -> AppResult<()> {
     opened(|| {
         if unsafe { GetClipboardSequenceNumber() } != sequence {
-            return Err("剪贴板已被替换".into());
+            return Err("剪贴板已更新".into());
         }
-        let &(_, format) = FORMATS
-            .text
-            .iter()
-            .find(|(kind, _)| *kind == item.kind)
-            .ok_or("剪贴板格式无效")?;
-        memory(format, |bytes| {
-            let chunk = bytes
-                .get(offset..offset + buf.len())
-                .ok_or("剪贴板长度已改变")?;
-            buf.copy_from_slice(chunk);
+        memory(CF_DIBV5.0, |data| {
+            buf.copy_from_slice(
+                data.get(offset..offset + buf.len())
+                    .ok_or("位图长度已改变")?,
+            );
             Ok(())
         })
     })
 }
 
-fn local(hub: &Hub) -> AppResult<Option<Arc<Source>>> {
+fn drop_paths() -> AppResult<Vec<PathBuf>> {
+    paths_from_drop(unsafe { GetClipboardData(CF_HDROP.0.into())? }.0)
+}
+
+fn paths_from_drop(handle: *mut c_void) -> AppResult<Vec<PathBuf>> {
     let mut paths = Vec::new();
+    unsafe {
+        let count = DragQueryFileW(handle, u32::MAX, null_mut(), 0);
+        if count > MAX_ITEMS as u32 {
+            return Err("文件太多".into());
+        }
+        for i in 0..count {
+            let n = DragQueryFileW(handle, i, null_mut(), 0);
+            if n == 0 || n > 32767 {
+                return Err("无效的文件路径".into());
+            }
+            let mut wide = vec![0; n as usize + 1];
+            if DragQueryFileW(handle, i, wide.as_mut_ptr(), n + 1) != n {
+                return Err("无法读取路径".into());
+            }
+            paths.push(PathBuf::from(OsString::from_wide(&wide[..n as usize])));
+        }
+    }
+    Ok(paths)
+}
+
+// 部分资源管理器只提供 Shell IDList，须在关闭 Win32 剪贴板后向 OLE 请求路径。
+fn shell_paths() -> AppResult<Vec<PathBuf>> {
+    shell_items(&unsafe { OleGetClipboard()? })
+}
+
+fn shell_items(data: &IDataObject) -> AppResult<Vec<PathBuf>> {
+    unsafe {
+        let selection: IShellItemArray = SHCreateShellItemArrayFromDataObject(data)?;
+        let count = selection.GetCount()?;
+        if count > MAX_ITEMS as u32 {
+            return Err("文件太多".into());
+        }
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let path = selection.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            paths.push(PathBuf::from(OsString::from_wide(path.as_wide())));
+            CoTaskMemFree(Some(path.0.cast()));
+        }
+        Ok(paths)
+    }
+}
+
+// HGLOBAL 可能带有分配填充。图片内部也有零字节，按 PNG 结束块或位图头取长度。
+fn payload(kind: Kind, data: &[u8]) -> Option<&[u8]> {
+    let n = match kind {
+        Kind::Text => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|&s| s == [0, 0])
+            .map(|i| (i + 1) * 2),
+        Kind::Html | Kind::Rtf => data.iter().position(|&b| b == 0).map(|i| i + 1),
+        Kind::Png => {
+            let end = b"\0\0\0\0IEND\xaeB\x60\x82";
+            let i = data.windows(end.len()).rposition(|s| s == end)?;
+            return data.get(..i + end.len());
+        }
+        Kind::Dib => {
+            use windows_sys::Win32::Graphics::Gdi::BITMAPV5HEADER;
+            let header = size_of::<BITMAPV5HEADER>();
+            let bytes = u32::from_le_bytes(data.get(20..24)?.try_into().ok()?);
+            if bytes == 0 || !data.starts_with(&(header as u32).to_le_bytes()) {
+                return None;
+            }
+            return data.get(..header.checked_add(bytes as usize)?);
+        }
+        _ => return None,
+    };
+    Some(&data[..n.unwrap_or(data.len())])
+}
+
+fn local(hub: &Hub) -> AppResult<Option<Arc<Source>>> {
+    let mut source = Local::default();
+    let mut paths = Vec::new();
+    let mut shell = false;
     let mut items = Vec::new();
     let mut remaining = hub.limit;
-    let sequence = opened(|| {
+    source.sequence = opened(|| {
         if available(FORMATS.marker)
             || available(FORMATS.exclude)
             || (available(FORMATS.history)
@@ -124,62 +204,51 @@ fn local(hub: &Hub) -> AppResult<Option<Arc<Source>>> {
         {
             return Ok(0);
         }
+        shell = available(FORMATS.shell);
         if available(CF_HDROP.0) {
-            unsafe {
-                let handle = GetClipboardData(CF_HDROP.0.into())?;
-                let count = DragQueryFileW(handle.0, u32::MAX, null_mut(), 0);
-                if count > MAX_ITEMS as u32 {
-                    return Err("文件太多".into());
-                }
-                for i in 0..count {
-                    let n = DragQueryFileW(handle.0, i, null_mut(), 0);
-                    if n == 0 || n > 32767 {
-                        return Err("无效的文件路径".into());
-                    }
-                    let mut wide = vec![0; n as usize + 1];
-                    if DragQueryFileW(handle.0, i, wide.as_mut_ptr(), n + 1) != n {
-                        return Err("无法读取路径".into());
-                    }
-                    paths.push(PathBuf::from(OsString::from_wide(&wide[..n as usize])));
-                }
+            match drop_paths() {
+                Ok(v) => paths = v,
+                Err(e) if !shell => return Err(e),
+                Err(_) => {}
             }
-        } else {
-            for (kind, format) in FORMATS.text {
-                if available(format) {
-                    // 只取有效长度，不复制 HGLOBAL 容量中的尾部填充字节。
-                    let size = memory(format, |data| {
-                        let within = &data[..remaining.min(data.len() as u64) as usize];
-                        let end = if kind == Kind::Text {
-                            within
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .position(|&s| s == [0, 0])
-                                .map(|i| (i + 1) * 2)
-                        } else {
-                            within.iter().position(|&b| b == 0).map(|i| i + 1)
-                        };
-                        Ok(end.unwrap_or(data.len()) as u64)
-                    })?;
+        } else if !shell {
+            for (kind, format) in FORMATS.data {
+                if !available(format)
+                    || kind.is_image() && items.iter().any(|i: &Item| !i.kind.is_image())
+                {
+                    continue;
+                }
+                memory(format, |data| {
+                    let Some(data) = payload(kind, data) else {
+                        return Ok(());
+                    };
+                    let size = data.len() as u64;
+                    if kind == Kind::Dib && size > remaining {
+                        return Ok(());
+                    }
                     remaining = remaining.checked_sub(size).ok_or("超过剪贴板同步上限")?;
+                    source.data.push(if kind == Kind::Dib {
+                        Vec::new()
+                    } else {
+                        data.to_vec()
+                    });
                     items.push(Item {
                         kind,
                         size,
                         name: String::new(),
                     });
-                }
+                    Ok(())
+                })?;
             }
         }
         Ok(unsafe { GetClipboardSequenceNumber() })
     })?;
-    if sequence == 0 {
+    if source.sequence == 0 {
         return Ok(None);
     }
-    let mut source = Local {
-        sequence,
-        files: Vec::new(),
-        open: Default::default(),
-    };
+    if shell && paths.is_empty() {
+        paths = shell_paths()?;
+    }
     for path in paths {
         if !path.is_absolute()
             || !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
@@ -193,7 +262,7 @@ fn local(hub: &Hub) -> AppResult<Option<Arc<Source>>> {
             &mut remaining,
         )?;
     }
-    if unsafe { GetClipboardSequenceNumber() } != sequence {
+    if unsafe { GetClipboardSequenceNumber() } != source.sequence {
         return Ok(None);
     }
     let offer = Offer {
@@ -212,13 +281,6 @@ pub(super) fn wake(hub: &Hub) {
     }
 }
 
-fn usable(source: &Source) -> bool {
-    match &source.origin {
-        Origin::Local(_) => true,
-        Origin::Remote(w) => w.upgrade().is_some_and(|p| !p.closed.load(Relaxed)),
-    }
-}
-
 fn clear(data: &mut Option<IDataObject>) {
     // 只撤销仍属本会话的延迟对象，绝不清空用户后来复制的内容。
     if let Some(object) = data.take()
@@ -230,18 +292,23 @@ fn clear(data: &mut Option<IDataObject>) {
     }
 }
 
-pub(super) fn run(hub: &Arc<Hub>) -> AppResult<()> {
-    unsafe {
-        OleInitialize(None)?;
+struct Apartment;
+impl Apartment {
+    fn open() -> Result<Self> {
+        unsafe {
+            OleInitialize(None)?;
+        }
+        Ok(Self)
     }
-    let result = message_loop(hub);
-    unsafe {
-        OleUninitialize();
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { OleUninitialize() };
     }
-    result
 }
 
-fn message_loop(hub: &Arc<Hub>) -> AppResult<()> {
+pub(super) fn run(hub: &Arc<Hub>) -> AppResult<()> {
+    let _apartment = Apartment::open()?;
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -276,9 +343,12 @@ fn message_loop(hub: &Arc<Hub>) -> AppResult<()> {
                 sequence = next;
                 installed.take();
                 hub.current.lock().unwrap().take();
-                if let Ok(Some(source)) = local(hub) {
-                    sequence = unsafe { GetClipboardSequenceNumber() };
-                    let _ = hub.publish(source);
+                match local(hub) {
+                    Ok(Some(source)) => {
+                        let _ = hub.publish(source);
+                    }
+                    Ok(None) => {}
+                    Err(_e) => debug_log!("读取剪贴板失败：{_e}"),
                 }
             }
             WM_APP if msg.hwnd.0.is_null() => {
@@ -287,7 +357,7 @@ fn message_loop(hub: &Arc<Hub>) -> AppResult<()> {
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .is_some_and(|s| !usable(s));
+                    .is_some_and(|s| !s.usable());
                 if expired {
                     hub.current.lock().unwrap().take();
                     clear(&mut installed);
@@ -295,7 +365,7 @@ fn message_loop(hub: &Arc<Hub>) -> AppResult<()> {
                 let Some(source) = hub.incoming.lock().unwrap().take() else {
                     continue;
                 };
-                if !usable(&source)
+                if !source.usable()
                     || hub
                         .current
                         .lock()
@@ -307,6 +377,7 @@ fn message_loop(hub: &Arc<Hub>) -> AppResult<()> {
                 }
                 let object: IDataObject = Data {
                     source: source.clone(),
+                    drag: None,
                 }
                 .into();
                 for _ in 0..6 {
@@ -380,7 +451,14 @@ fn descriptors(items: &[Item]) -> Result<STGMEDIUM> {
                 *slot = c;
             }
             let descriptor = FILEDESCRIPTORW {
-                dwFlags: (FD_ATTRIBUTES.0 | FD_FILESIZE.0 | FD_PROGRESSUI.0 | FD_UNICODE.0) as u32,
+                dwFlags: (FD_ATTRIBUTES.0
+                    | FD_PROGRESSUI.0
+                    | FD_UNICODE.0
+                    | if item.kind == Kind::File {
+                        FD_FILESIZE.0
+                    } else {
+                        0
+                    }) as u32,
                 dwFileAttributes: if item.kind == Kind::Folder {
                     0x10
                 } else {
@@ -402,18 +480,22 @@ fn descriptors(items: &[Item]) -> Result<STGMEDIUM> {
 #[implement(IDataObject)]
 pub(super) struct Data {
     pub(super) source: Arc<Source>,
+    pub(super) drag: Option<(Arc<drag::Files>, Arc<std::sync::atomic::AtomicU8>)>,
 }
 
 impl Data {
     fn formats(&self) -> Vec<FORMATETC> {
         let f = &*FORMATS;
         let items = &self.source.offer.items;
-        let mut formats = Vec::with_capacity(5);
+        let mut formats = Vec::with_capacity(items.len().min(f.data.len()) + 2);
         if items[0].kind.is_path() {
             formats.extend([f.group, f.contents, f.effect].map(format));
+            if self.drag.is_some() {
+                formats.push(format(CF_HDROP.0));
+            }
         } else {
             formats.extend(
-                f.text
+                f.data
                     .iter()
                     .filter(|(k, _)| items.iter().any(|item| item.kind == *k))
                     .map(|&(_, id)| format(id)),
@@ -434,9 +516,19 @@ impl IDataObject_Impl for Data_Impl {
         if id == f.group {
             return descriptors(items);
         }
+        if id == CF_HDROP.0
+            && let Some((files, action)) = &self.drag
+        {
+            return windows_drag::drop_medium(files, &self.source, action);
+        }
         if id == f.contents {
-            let index = request.lindex as usize;
-            if !items.get(index).is_some_and(|v| v.kind == Kind::File) {
+            // 部分目标会对目录请求空流，单文件应用也可能使用默认索引。
+            let index = if request.lindex == -1 && items.len() == 1 {
+                0
+            } else {
+                request.lindex as usize
+            };
+            if index >= items.len() {
                 return Err(DV_E_LINDEX.into());
             }
             let stream: IStream = Stream {
@@ -460,7 +552,7 @@ impl IDataObject_Impl for Data_Impl {
             });
         }
         let &(kind, _) = f
-            .text
+            .data
             .iter()
             .find(|(_, n)| *n == id)
             .ok_or(DV_E_FORMATETC)?;
@@ -469,8 +561,11 @@ impl IDataObject_Impl for Data_Impl {
             .position(|v| v.kind == kind)
             .ok_or(DV_E_FORMATETC)?;
         let n = usize::try_from(items[index].size).map_err(|_| E_OUTOFMEMORY)?;
-        global(n.checked_add(2).ok_or(E_OUTOFMEMORY)?, |buf| {
-            fill(&self.source, index, 0, &mut buf[..n])
+        let padding = if kind.is_image() { 0 } else { 2 };
+        global(n.checked_add(padding).ok_or(E_OUTOFMEMORY)?, |buf| {
+            self.source
+                .read_at(index, 0, &mut buf[..n])
+                .map_err(read_error)
         })
     }
 
@@ -519,19 +614,17 @@ impl IDataObject_Impl for Data_Impl {
     }
 }
 
-// 文本写入请求方的 HGLOBAL，文件直接填充调用者的 Read 缓冲区。
-fn fill(source: &Source, index: usize, mut offset: u64, buf: &mut [u8]) -> Result<()> {
-    for part in buf.chunks_mut(BLOCK) {
-        let req = Request {
-            id: source.offer.id,
-            item: index as u32,
-            offset,
-            len: part.len() as u32,
-        };
-        source.read(req, part).map_err(|_| STG_E_READFAULT)?;
-        offset += part.len() as u64;
+fn read_error(e: Box<dyn std::error::Error>) -> windows_core::Error {
+    debug_log!("读取虚拟文件失败：{e}");
+    use super::ReadError::*;
+    match e.downcast_ref::<super::ReadError>() {
+        Some(Expired | Changed) => STG_E_REVERTED,
+        Some(Disconnected) => HRESULT::from_win32(ERROR_CONNECTION_ABORTED.0),
+        Some(Timeout) => HRESULT::from_win32(ERROR_TIMEOUT.0),
+        Some(Unavailable) => STG_E_ACCESSDENIED,
+        _ => STG_E_READFAULT,
     }
-    Ok(())
+    .into()
 }
 
 #[implement(IStream)]
@@ -548,7 +641,9 @@ impl Stream {
     fn read(&self, buf: &mut [u8]) -> Result<usize> {
         let offset = self.position.get();
         let n = self.size().saturating_sub(offset).min(buf.len() as u64) as usize;
-        fill(&self.source, self.index, offset, &mut buf[..n])?;
+        self.source
+            .read_at(self.index, offset, &mut buf[..n])
+            .map_err(read_error)?;
         self.position.set(offset + n as u64);
         Ok(n)
     }

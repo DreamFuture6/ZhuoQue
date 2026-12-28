@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn crossing_dpi_keeps_the_image_aligned_with_the_pixel_buffer() -> Result<()> {
+    use slint::platform::{self, WindowEvent};
+    let adapter = crate::platform::offscreen_window()?;
+    let ui = PinnedImage::new()?;
+    let image = |blue| {
+        image_for_ui(&RgbaImage::from_fn(241, 161, |x, y| {
+            image::Rgba([
+                if x < 120 { 255 } else { 0 },
+                if y < 80 { 255 } else { 0 },
+                blue,
+                255,
+            ])
+        }))
+    };
+    ui.show()?;
+    let window = ui.window();
+    let size = PhysicalSize::new(241, 161);
+    window.set_size(size);
+    let mut pixels = vec![slint::Rgb8Pixel::default(); 241 * 161];
+    let mut blue = 80;
+    for scale_factor in [1., 1.5, 1., 2., 1.25, 1.75, 1.] {
+        // 仅改变 DPI，不再调用 set_size，模拟跨屏但物理尺寸未变化的窗口。
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        sync_pin_size(window);
+        // 每帧改变蓝色通道，避免上一块屏幕的残留像素误通过校验。
+        blue = 255 - blue;
+        ui.set_picture(image(blue));
+        platform::update_timers_and_animations();
+        assert!(adapter.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 241);
+        }));
+        assert_eq!(window.size(), size);
+        for (x, y) in [(108, 72), (132, 72), (108, 88), (132, 88), (220, 140)] {
+            let pixel = pixels[y * 241 + x];
+            assert_eq!(
+                (pixel.r > 128, pixel.g > 128),
+                (x < 120, y < 80),
+                "DPI {scale_factor} at {x},{y}"
+            );
+            assert!(pixel.b.abs_diff(blue) <= 1);
+        }
+    }
+    ui.hide()?;
+    Ok(())
+}
+
+#[test]
 fn history_keeps_newest_records_and_images() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pins = Manager::load(dir.path().into())?;

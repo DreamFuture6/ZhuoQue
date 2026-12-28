@@ -5,6 +5,7 @@ import { Theme } from "theme.slint";
 // 按下按钮时先结束当前输入，保留输入框自身的点击和选字行为。
 export component ClickArea inherits TouchArea {
     mouse-cursor: pointer;
+    callback right-clicked();
 
     idle := FocusScope {
         focus-on-click: false;
@@ -13,6 +14,9 @@ export component ClickArea inherits TouchArea {
 
     pointer-event(e) => {
         if e.kind == PointerEventKind.down && TextInputInterface.text-input-focused { idle.focus(); }
+        if e.kind == PointerEventKind.up && e.button == PointerEventButton.right && self.has-hover {
+            self.right-clicked();
+        }
     }
 }
 
@@ -122,6 +126,17 @@ export component ToolSpinBox inherits Rectangle {
         editor.text = root.display-value();
     }
 
+    function finish-edit() {
+        if editor.text.is-float() {
+            let exact = editor.text.to-float() * (root.tenths ? 10 : 1);
+            if exact >= root.minimum && exact <= root.maximum && exact == round(exact)
+                    && (!root.commit-on-finish || mod(exact - root.minimum, root.step-size) == 0) {
+                root.update-value(round(exact));
+            }
+        }
+        editor.text = root.display-value();
+    }
+
     changed value => {
         if !editor.has-focus {
             editor.text = root.display-value();
@@ -167,10 +182,7 @@ export component ToolSpinBox inherits Rectangle {
             input-type: root.tenths ? InputType.decimal : InputType.number;
             enabled: root.enabled;
 
-            accepted => {
-                if self.text.is-float() { root.update-value(root.parse-value(self.text)); }
-                else { self.text = root.display-value(); }
-            }
+            accepted => { root.finish-edit(); self.clear-focus(); }
 
             edited => {
                 if !root.commit-on-finish && self.text.is-float() {
@@ -179,14 +191,10 @@ export component ToolSpinBox inherits Rectangle {
                 }
             }
 
-            changed has-focus => {
-                if !self.has-focus {
-                    if root.commit-on-finish { self.accepted(); }
-                    else { self.text = root.display-value(); }
-                }
-            }
+            changed has-focus => { if !self.has-focus { root.finish-edit(); } }
 
             key-pressed(e) => {
+                if e.text == Key.Return { self.accepted(); return accept; }
                 if e.text != Key.UpArrow && e.text != Key.DownArrow { return reject; }
                 root.update-value(root.value + (e.text == Key.UpArrow ? root.step-size : -root.step-size));
                 return accept;
@@ -558,6 +566,7 @@ export component ToolButton inherits Rectangle {
     in property <bool> exporting: false;
 
     callback clicked();
+    callback right-clicked <=> touch.right-clicked;
 
     width: 32 * Theme.unit;
     height: self.width;

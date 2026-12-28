@@ -73,7 +73,6 @@ export component DropZone inherits Window {
     changed current => {
         if root.current < 0 { root.draft = ""; root.members = []; keys.focus(); }
     }
-    callback move-window();
     callback drag-out(int) -> bool;
     pure callback preview(int) -> string;
     callback place(int, int, int);
@@ -161,14 +160,11 @@ export component DropZone inherits Window {
                 close := ClickArea { clicked => { root.close(); } }
             }
         }
-        TouchArea {
+        WindowMoveArea {
             x: 0px;
             y: 0px;
             width: root.width - 38 * Theme.unit;
             height: root.header-height;
-            pointer-event(e) => {
-                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.move-window(); }
-            }
         }
         if root.current < 0: Rectangle {
             property <int> source: -1;

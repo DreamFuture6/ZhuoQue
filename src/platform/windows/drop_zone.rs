@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::{
 };
 
 pub fn open(path: &Path) {
-    let path = crate::utils::wide_path(path);
+    let path = crate::platform::wide_path(path);
     unsafe {
         ShellExecuteW(null_mut(), null(), path.as_ptr(), null(), null(), 1);
     }
@@ -41,7 +41,7 @@ pub fn open(path: &Path) {
 
 // winit 默认只逐个通知文件路径。替换当前窗口的接收器，在一次 Drop 中读取整组文件或文本。
 pub fn register(window: &Window, ui: &DropZone, zone: &Rc<Zone>) -> crate::Result<()> {
-    let hwnd = crate::utils::win32_handle(window)?;
+    let hwnd = crate::platform::win32_handle(window)?;
     let target: IDropTarget = Target {
         ui: ui.as_weak(),
         zone: Rc::downgrade(zone),
@@ -52,7 +52,7 @@ pub fn register(window: &Window, ui: &DropZone, zone: &Rc<Zone>) -> crate::Resul
         let _ = RevokeDragDrop(hwnd);
         RegisterDragDrop(hwnd, &target)?;
     }
-    crate::utils::exclude_global_mouse(hwnd);
+    crate::platform::exclude_global_mouse(hwnd);
     let (zone, weak) = (zone.clone(), ui.as_weak());
     ui.on_drag_out(move |index| {
         let (zone, weak) = (zone.clone(), weak.clone());
@@ -342,5 +342,5 @@ impl IDropTarget_Impl for Target_Impl {
 }
 
 #[cfg(test)]
-#[path = "tests/native.rs"]
+#[path = "tests/drop_zone.rs"]
 mod tests;

@@ -1,16 +1,21 @@
 //! 每条链路只允许一次在途读取。逐块应答产生背压，慢速粘贴不积压文件内容。
+use super::super::audio;
 use super::*;
 use std::{
     io::{Read, Write},
     net::{Shutdown, TcpStream},
     sync::mpsc::{self, Receiver, SyncSender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MORE: u8 = 0;
 const OFFER: u8 = 1;
 const READ: u8 = 2;
 const DATA: u8 = 3;
+const AUDIO_CONTROL: u8 = 4;
+const AUDIO_FRAME: u8 = 5;
+const DRAG: u8 = 6;
+const FAILED: u8 = 7;
 
 pub(in crate::settings::kvm) struct Peer {
     tcp: TcpStream,
@@ -18,11 +23,21 @@ pub(in crate::settings::kvm) struct Peer {
     writer: Mutex<(Vec<u8>, Vec<u8>)>,
     reply: SyncSender<Vec<u8>>,
     response: Mutex<Receiver<Vec<u8>>>,
-    pub(super) closed: AtomicBool,
+    pub(in crate::settings::kvm) closed: AtomicBool,
+    pub(super) images: bool,
+    pub(in crate::settings::kvm) audio: Option<audio::Port>,
+    pub(in crate::settings::kvm) drag: Option<drag::Port>,
+    reading: Mutex<Option<(Arc<Source>, Instant)>>,
 }
 
 impl Peer {
-    pub(in crate::settings::kvm) fn new(tcp: TcpStream, noise: snow::TransportState) -> Arc<Self> {
+    pub(in crate::settings::kvm) fn new(
+        tcp: TcpStream,
+        noise: snow::TransportState,
+        images: bool,
+        audio: bool,
+        drag: bool,
+    ) -> Arc<Self> {
         let (reply, response) = mpsc::sync_channel(1);
         Arc::new(Self {
             tcp,
@@ -31,7 +46,43 @@ impl Peer {
             reply,
             response: Mutex::new(response),
             closed: AtomicBool::default(),
+            images,
+            audio: audio.then(audio::Port::default),
+            drag: drag.then(drag::Port::default),
+            reading: Mutex::default(),
         })
+    }
+
+    // 资源管理器可在剪贴板更新后继续读取已打开的流。每个接收端只保留最近一次读取的文件清单。
+    pub(super) fn keep_reading(&self, source: Arc<Source>) {
+        *self.reading.lock().unwrap() = Some((source, Instant::now()));
+    }
+
+    pub(super) fn reading(&self, id: u64) -> Option<Arc<Source>> {
+        let mut slot = self.reading.lock().unwrap();
+        let (source, last) = slot.as_ref()?;
+        if last.elapsed() > Duration::from_secs(30) {
+            slot.take();
+            return None;
+        }
+        (source.offer.id == id).then(|| source.clone())
+    }
+
+    pub(super) fn send_drag(&self, msg: &drag::Message) -> Result<()> {
+        let bytes = serde_json::to_vec(msg)?;
+        if self.drag.is_none() || bytes.len() > MAX_LIST {
+            return Err("无法发送拖放清单".into());
+        }
+        self.send(DRAG, &bytes).inspect_err(|_| self.close())
+    }
+
+    pub(in crate::settings::kvm) fn signal(&self, signal: audio::Signal) -> Result<()> {
+        self.send(AUDIO_CONTROL, &serde_json::to_vec(&signal)?)
+            .inspect_err(|_| self.close())
+    }
+
+    pub(in crate::settings::kvm) fn send_audio(&self, frame: &[u8]) -> Result<()> {
+        self.send(AUDIO_FRAME, frame).inspect_err(|_| self.close())
     }
 
     pub(in crate::settings::kvm) fn close(&self) {
@@ -71,13 +122,23 @@ impl Peer {
     pub(super) fn fetch(&self, request: Request, buf: &mut [u8]) -> Result<()> {
         let rx = self.response.lock().unwrap();
         if self.closed.load(Relaxed) {
-            return Err("剪贴板连接已关闭".into());
+            return Err(ReadError::Disconnected.into());
         }
         self.send(READ, &serde_json::to_vec(&request)?)
-            .inspect_err(|_| self.close())?;
-        let bytes = rx
-            .recv_timeout(Duration::from_secs(10))
-            .inspect_err(|_| self.close())?;
+            .map_err(|_| {
+                self.close();
+                ReadError::Disconnected
+            })?;
+        let bytes = rx.recv_timeout(Duration::from_secs(30)).map_err(|_| {
+            self.close();
+            ReadError::Timeout
+        })?;
+        if bytes.is_empty() {
+            return Err(ReadError::Disconnected.into());
+        }
+        if bytes[0] == FAILED {
+            return Err(serde_json::from_slice::<ReadError>(&bytes[1..])?.into());
+        }
         if bytes.len() != buf.len() + 1 {
             return Err("剪贴板已失效".into());
         }
@@ -105,12 +166,26 @@ impl Peer {
                 .read_message(&frame, &mut plain)?;
             let kind = plain[0];
             match kind {
-                MORE | OFFER => {
+                AUDIO_CONTROL | AUDIO_FRAME if list.is_empty() => {
+                    let port = self.audio.as_ref().ok_or("未协商音频传输")?;
+                    if kind == AUDIO_CONTROL {
+                        port.control(hub.controller, &plain[1..])?;
+                    } else {
+                        port.frame(&plain[1..])?;
+                    }
+                }
+                MORE | OFFER | DRAG => {
                     if plain.len() == 1 || list.len() + plain.len() - 1 > MAX_LIST {
                         return Err("清单过长".into());
                     }
                     list.extend_from_slice(&plain[1..]);
-                    if kind == OFFER {
+                    if kind == DRAG {
+                        self.drag
+                            .as_ref()
+                            .ok_or("未协商拖放")?
+                            .receive(hub.controller, serde_json::from_slice(&list)?)?;
+                        list = Vec::new();
+                    } else if kind == OFFER {
                         hub.receive(self, serde_json::from_slice(&list)?);
                         list = Vec::new();
                     }
@@ -121,12 +196,20 @@ impl Peer {
                         return Err("读取长度无效".into());
                     }
                     plain.resize(r.len as usize, 0);
-                    if hub.serve(self, r, &mut plain).is_err() {
+                    if let Err(e) = hub.serve(self, r, &mut plain) {
+                        debug_log!("文件读取失败：{e}");
+                        if self.drag.is_some() {
+                            let fault = e
+                                .downcast_ref::<ReadError>()
+                                .unwrap_or(&ReadError::Unavailable);
+                            self.send(FAILED, &serde_json::to_vec(fault)?)?;
+                            continue;
+                        }
                         plain.clear();
                     }
                     self.send(DATA, &plain)?;
                 }
-                DATA if list.is_empty() => self
+                DATA | FAILED if list.is_empty() => self
                     .reply
                     .try_send(std::mem::take(&mut plain))
                     .map_err(|_| "剪贴板应答异常")?,

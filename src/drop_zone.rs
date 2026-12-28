@@ -13,7 +13,13 @@ use std::{
 };
 
 #[cfg(windows)]
+#[path = "platform/windows/drop_zone.rs"]
 mod native;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/drop_zone.rs"]
+mod native;
+#[cfg(target_os = "linux")]
+pub(crate) use native::drag_files;
 
 fn hover(ui: &DropZone, x: i32, y: i32, files: bool) -> i32 {
     let pos = ui.window().position();
@@ -412,18 +418,15 @@ impl Zone {
         if !self.enabled.get() || self.window.borrow().upgrade().is_none() {
             return Ok(());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
-            crate::utils::prepare_tool_window(&window);
+            crate::platform::prepare_tool_window(&window);
             native::register(&window, &ui, self)?;
         }
         #[cfg(not(windows))]
         self.bind_files(&ui);
         let zone = self.clone();
         ui.on_preview(move |i| zone.grid.borrow().preview(i as usize));
-        ui.on_move_window(move || {
-            let _ = window.drag_window();
-        });
         let zone = self.clone();
         ui.on_place(move |from, to, side| {
             zone.update_grid(|g| g.place(from as usize, to, side));
@@ -442,7 +445,7 @@ impl Zone {
         });
         self.refresh(&ui);
         self.position(&ui, true);
-        ui.show()?;
+        crate::platform::show_tool(&ui)?;
         Ok(())
     }
 

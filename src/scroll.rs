@@ -1,10 +1,8 @@
 const BORDER: f32 = 3.0;
 const GAP: f32 = 8.0;
 
-use crate::scroll_native::{Source, configure_window};
-use crate::utils::{
-    capture_bounds, crop_image, focus_window, image_for_ui, save_image_dialog, screen_position,
-};
+use crate::platform::scroll::{Source, show_window};
+use crate::utils::{capture_bounds, crop_image, image_for_ui, save_image_dialog, screen_position};
 use crate::{Capture, Result, ScrollOverlay, ScrollToolbar, ToolMenu};
 
 use slint::winit_030::WinitWindowAccessor;
@@ -136,7 +134,7 @@ impl Manager {
         for window in [m.overlay.window(), m.bar.window(), m.menu.window()] {
             let _native = window.winit_window().await?;
             #[cfg(windows)]
-            crate::utils::prepare_tool_window(&_native);
+            crate::platform::prepare_tool_window(&_native);
         }
         m.open(capture, id, original)?;
         owner.replace(Some(m));
@@ -150,7 +148,7 @@ impl Manager {
         let [x0, y0, x1, y1] = crop;
 
         if x1.saturating_sub(x0) < 64 || y1.saturating_sub(y0) < 64 {
-            return Err("长截图选区的宽、高都至少需要 64 个像素".into());
+            return Err("长截图宽高均需至少 64 像素".into());
         }
         let limit = (capture.get_scroll_limit() as u32 + 1) * 16_384;
         stitch::check_size(x1 - x0, y1 - y0, limit)?;
@@ -267,8 +265,7 @@ impl Manager {
         let session = self.session.borrow();
         let s = session.as_ref().ok_or("长截图已经关闭")?;
 
-        self.overlay.show()?;
-        configure_window(self.overlay.window(), true)?;
+        show_window(&self.overlay, true)?;
 
         self.bar.window().set_position(screen_position(
             s.origin,
@@ -277,10 +274,7 @@ impl Manager {
             s.layout.bar[1],
         ));
 
-        self.bar.show()?;
-        configure_window(self.bar.window(), false)?;
-
-        Ok(())
+        show_window(&self.bar, false)
     }
 
     fn open_menu(&self, x: f32, y: f32) -> Result<()> {
@@ -337,10 +331,10 @@ impl Manager {
             .window()
             .set_position(screen_position(s.origin, s.scale, mx, my));
 
-        self.menu.show()?;
-        configure_window(self.menu.window(), false)?;
+        show_window(&self.menu, false)?;
 
-        focus_window(self.menu.window());
+        #[cfg(not(target_os = "linux"))]
+        crate::utils::focus_window(self.menu.window());
 
         Ok(())
     }
@@ -460,20 +454,15 @@ impl Manager {
             self.overlay.set_preview(image_for_ui(&image));
         }
 
-        // 无论缩略图是否发生变化，都允许独立更新绿框位置
+        // 仅移动视口时复用缩略图。
         if has_image {
-            let length = if v.horizontal { v.width } else { v.height } as f32;
-
-            let p = v.position as f32 / length;
-            let span = v.span as f32 / length;
-
-            self.overlay.set_view_x(if v.horizontal { p } else { 0. });
-            self.overlay.set_view_y(if v.horizontal { 0. } else { p });
-
-            self.overlay
-                .set_view_width(if v.horizontal { span } else { 1. });
-            self.overlay
-                .set_view_height(if v.horizontal { 1. } else { span });
+            let (_, length) = axes(v.horizontal, (v.width, v.height));
+            let (x, y) = axes(v.horizontal, (0., v.position as f32 / length as f32));
+            let (w, h) = axes(v.horizontal, (1., v.span as f32 / length as f32));
+            self.overlay.set_view_x(x);
+            self.overlay.set_view_y(y);
+            self.overlay.set_view_width(w);
+            self.overlay.set_view_height(h);
         } else {
             self.overlay.set_preview(Image::default());
         }
@@ -573,7 +562,7 @@ fn place(sw: f32, sh: f32, area: [f32; 4], width: f32, bar_space: f32) -> Result
             let w = (left - 2. * GAP).min(200.);
             (left - GAP - w, w)
         } else {
-            return Err("请在选区右侧或左侧留出至少 88px 的预览空间".into());
+            return Err("选区一侧需留 88 像素预览空间".into());
         };
         ([bx, by], px, pw, bottom - GAP)
     };
@@ -730,12 +719,18 @@ fn worker(
     }
 }
 
+// 在屏幕坐标 (x, y) 和拼接坐标 (横截面, 滚动方向) 之间双向转换。
+fn axes<T>(horizontal: bool, (a, b): (T, T)) -> (T, T) {
+    if horizontal { (b, a) } else { (a, b) }
+}
+
 mod stitch {
+    use super::axes;
     use std::{
         collections::{HashMap, VecDeque},
         hash::{DefaultHasher, Hasher},
+        ops::RangeInclusive,
     };
-
     use xcap::image::{RgbaImage, imageops};
 
     // ---------- 算法参数 ----------
@@ -754,7 +749,39 @@ mod stitch {
     const PREVIEW_WIDTH: u32 = 320;
     const PREVIEW_HEIGHT: u32 = 900;
 
-    // ---------- 每行/列的预计算特征 ----------
+    // 全图重定位只复核像素，不需要重新建立候选窗口的行索引。
+    struct Pixels {
+        cross: usize,
+        gray: Vec<u8>,
+        edge: Vec<u8>,
+    }
+
+    impl Pixels {
+        fn new(image: &RgbaImage, horizontal: bool) -> Self {
+            let (cross, span) = axes(horizontal, image.dimensions());
+            let cross = cross as usize;
+            let mut gray = vec![0; cross * span as usize];
+            let (x_stride, y_stride) = axes(horizontal, (1, cross));
+            for (y, row) in image.rows().enumerate() {
+                for (x, pixel) in row.enumerate() {
+                    let [r, g, b, _] = pixel.0;
+                    let value = (u32::from(r) * 77 + u32::from(g) * 150 + u32::from(b) * 29) >> 8;
+                    gray[x * x_stride + y * y_stride] = value as u8;
+                }
+            }
+
+            let mut edge = vec![0; gray.len()];
+            for (v, row) in gray.chunks_exact(cross).enumerate() {
+                for (u, &value) in row.iter().enumerate() {
+                    let i = v * cross + u;
+                    let dx = row.get(u + 1).map_or(0, |&p| value.abs_diff(p));
+                    let dy = gray.get(i + cross).map_or(0, |&p| value.abs_diff(p));
+                    edge[i] = dx.max(dy);
+                }
+            }
+            Self { cross, gray, edge }
+        }
+    }
 
     struct LineFeature {
         hash: u64,
@@ -764,117 +791,82 @@ mod stitch {
 
     struct Features {
         samples: u32,
-        cross: usize,
-        span: usize,
-        gray: Vec<u8>,
-        edge: Vec<u8>,
+        pixels: Pixels,
         lines: Vec<LineFeature>,
+        unique: HashMap<u64, Option<usize>>,
     }
 
     impl Features {
         fn new(image: &RgbaImage, horizontal: bool, samples: u32) -> Self {
-            let (cross, span) = dimensions(image, horizontal);
-            let (cross, span) = (cross as usize, span as usize);
-
-            let mut gray = vec![0u8; cross * span];
-            let mut edge = vec![0u8; cross * span];
-
-            // 每帧仅执行一次灰度转换
-            // 水平模式转置存储，使后续匹配始终沿连续内存进行
-            for (x, y, pixel) in image.enumerate_pixels() {
-                let p = pixel.0;
-
-                let value =
-                    (u32::from(p[0]) * 77 + u32::from(p[1]) * 150 + u32::from(p[2]) * 29) >> 8;
-
-                let index = if horizontal {
-                    x as usize * cross + y as usize
-                } else {
-                    y as usize * cross + x as usize
-                };
-
-                gray[index] = value as u8;
-            }
-
-            // 预计算局部梯度，避免在每次匹配中重复计算
-            for v in 0..span {
-                for u in 0..cross {
-                    let i = v * cross + u;
-                    let a = gray[i];
-
-                    let dx = if u + 1 < cross {
-                        a.abs_diff(gray[i + 1])
-                    } else {
-                        0
-                    };
-
-                    let dy = if v + 1 < span {
-                        a.abs_diff(gray[i + cross])
-                    } else {
-                        0
-                    };
-
-                    edge[i] = dx.max(dy);
-                }
-            }
-
-            let mut lines = Vec::with_capacity(span);
-
-            // 每行划分为 8 个区域
-            // 每个区域记录平均灰度、最小灰度、
-            // 最大灰度、平均梯度
-            for v in 0..span {
-                let start = v * cross;
-                let row = &gray[start..start + cross];
-                let gradients = &edge[start..start + cross];
-
+            let pixels = Pixels::new(image, horizontal);
+            let cross = pixels.cross;
+            let rows = pixels
+                .gray
+                .chunks_exact(cross)
+                .zip(pixels.edge.chunks_exact(cross));
+            let mut lines = Vec::with_capacity(rows.len());
+            let mut unique = HashMap::with_capacity(rows.len());
+            for (i, (row, gradients)) in rows.enumerate() {
                 let mut hasher = DefaultHasher::new();
                 hasher.write(row);
-
-                let mut values = [0u8; FEATURE_SIZE];
-
-                for b in 0..BANDS {
-                    let lo = b * cross / BANDS;
-                    let hi = (b + 1) * cross / BANDS;
-
-                    let mut sum = 0u32;
-                    let mut sum_edge = 0u32;
-                    let mut min = 255u8;
-                    let mut max = 0u8;
-
-                    for u in lo..hi {
-                        let value = row[u];
-
-                        sum += u32::from(value);
-                        sum_edge += u32::from(gradients[u]);
-
-                        min = min.min(value);
-                        max = max.max(value);
-                    }
-
-                    let n = (hi - lo) as u32;
-
-                    values[b * 4] = (sum / n) as u8;
-                    values[b * 4 + 1] = min;
-                    values[b * 4 + 2] = max;
-                    values[b * 4 + 3] = (sum_edge / n) as u8;
+                let hash = hasher.finish();
+                let textured = gradients.iter().any(|&g| g >= MIN_TEXTURE);
+                if textured {
+                    // 只记录唯一的纹理行，重复出现后不再参与投票。
+                    unique
+                        .entry(hash)
+                        .and_modify(|pos| *pos = None)
+                        .or_insert(Some(i));
                 }
 
+                // 每段依次存储平均灰度、最小灰度、最大灰度、平均梯度。
+                let mut values = [0; FEATURE_SIZE];
+                let (bands, _) = values.as_chunks_mut::<4>();
+                for (b, band) in bands.iter_mut().enumerate() {
+                    let lo = b * cross / BANDS;
+                    let hi = (b + 1) * cross / BANDS;
+                    let (mut sum, mut sum_edge) = (0u32, 0u32);
+                    let (mut min, mut max) = (u8::MAX, 0);
+                    for u in lo..hi {
+                        sum += u32::from(row[u]);
+                        sum_edge += u32::from(gradients[u]);
+                        min = min.min(row[u]);
+                        max = max.max(row[u]);
+                    }
+                    let n = (hi - lo) as u32;
+                    *band = [(sum / n) as u8, min, max, (sum_edge / n) as u8];
+                }
                 lines.push(LineFeature {
-                    hash: hasher.finish(),
+                    hash,
                     values,
-                    textured: gradients.iter().any(|&v| v >= MIN_TEXTURE),
+                    textured,
                 });
             }
-
             Self {
                 samples,
-                cross,
-                span,
-                gray,
-                edge,
+                pixels,
                 lines,
+                unique,
             }
+        }
+
+        // 相邻帧只传入上一帧的唯一行，全图重定位则传入所有已拼接的行。
+        fn votes(
+            &self,
+            rows: impl Iterator<Item = (usize, u64)>,
+            shifts: RangeInclusive<i32>,
+        ) -> Vec<u32> {
+            let mut votes = vec![0; shifts.clone().count()];
+            for (i, hash) in rows {
+                let Some(&Some(j)) = self.unique.get(&hash) else {
+                    continue;
+                };
+                let shift = i as i32 - j as i32;
+                if shifts.contains(&shift) {
+                    votes[(shift - shifts.start()) as usize] += 1;
+                }
+            }
+            votes
         }
     }
 
@@ -902,7 +894,7 @@ mod stitch {
             samples: u32,
             limit: u32,
         ) -> Result<Self, &'static str> {
-            let (cross, span) = dimensions(&first, horizontal);
+            let (cross, span) = axes(horizontal, first.dimensions());
 
             if cross < 32 || span < 64 {
                 return Err("选区太小，无法可靠匹配");
@@ -931,12 +923,7 @@ mod stitch {
         }
 
         fn size_for(&self, span: u32) -> (u32, u32) {
-            let cross = self.features.cross as u32;
-            if self.horizontal {
-                (span, cross)
-            } else {
-                (cross, span)
-            }
+            axes(self.horizontal, (self.features.pixels.cross as u32, span))
         }
 
         pub fn dimensions(&self) -> (u32, u32) {
@@ -948,7 +935,7 @@ mod stitch {
         }
 
         pub fn viewport_len(&self) -> u32 {
-            self.features.span as u32
+            self.features.lines.len() as u32
         }
 
         pub fn image(&self) -> RgbaImage {
@@ -966,13 +953,9 @@ mod stitch {
                 if offset >= i64::from(span) {
                     break;
                 }
-                let next = offset + i64::from(dimensions(strip, self.horizontal).1);
+                let next = offset + i64::from(axes(self.horizontal, strip.dimensions()).1);
                 if next > 0 {
-                    let (x, y) = if self.horizontal {
-                        (offset, 0)
-                    } else {
-                        (0, offset)
-                    };
+                    let (x, y) = axes(self.horizontal, (0, offset));
                     imageops::replace(&mut image, strip, x, y);
                 }
                 offset = next;
@@ -984,31 +967,12 @@ mod stitch {
         fn find_global(&self, current: &Features) -> Option<u32> {
             const MAX_GLOBAL_CANDIDATES: usize = 6;
 
-            let span = current.span as u32;
-
-            // 当前画面必须完整位于已有长图范围内
-            let max_start = self.line_hashes.len().checked_sub(current.span)?;
-
-            // 复用原有函数，提取当前画面中唯一的纹理行
-            let unique = unique_lines(current);
-
-            // 每个候选绝对位置对应的投票数量
-            let mut votes = vec![0u32; max_start + 1];
-
-            // 遍历完整长图的行哈希
-            for (global_pos, hash) in self.line_hashes.iter().enumerate() {
-                let Some(&(local_pos, 1)) = unique.get(hash) else {
-                    continue;
-                };
-
-                let Some(start) = global_pos.checked_sub(local_pos) else {
-                    continue;
-                };
-
-                if start <= max_start {
-                    votes[start] += 1;
-                }
-            }
+            let span = self.viewport_len();
+            let max_start = self.length() - span;
+            let votes = current.votes(
+                self.line_hashes.iter().copied().enumerate(),
+                0..=max_start as i32,
+            );
 
             // 达到票数门槛的候选过多时，重复内容会令定位不可靠。
             let min_votes = MIN_VOTES.max(votes.iter().max()? / 2);
@@ -1024,7 +988,7 @@ mod stitch {
 
             best_match(starts.into_iter().map(|start| {
                 let image = self.window_at(start, span);
-                let reference = Features::new(&image, self.horizontal, current.samples);
+                let reference = Pixels::new(&image, self.horizontal);
                 (start, verify(&reference, current, 0))
             }))
         }
@@ -1118,7 +1082,7 @@ mod stitch {
             while remain > 0 {
                 let i = if before { 0 } else { self.strips.len() - 1 };
                 let strip = &mut self.strips[i];
-                let n = dimensions(strip, self.horizontal).1;
+                let n = axes(self.horizontal, strip.dimensions()).1;
                 if remain < n {
                     let start = if before { remain } else { 0 };
                     *strip = section(strip, start, n - remain, self.horizontal);
@@ -1157,37 +1121,35 @@ mod stitch {
 
             let mut preview = RgbaImage::new(pw, ph);
 
-            let (pcross, pspan) = if self.horizontal { (ph, pw) } else { (pw, ph) };
+            let (pcross, pspan) = axes(self.horizontal, (pw, ph));
+            let (cross, span) = axes(self.horizontal, (w, h));
+            let source =
+                |i, size, target| (u64::from(i) * u64::from(size) / u64::from(target)) as u32;
 
             let mut strips = self.strips.iter();
             let mut strip = strips.next().unwrap();
 
             let mut start = 0;
-            let mut end = dimensions(strip, self.horizontal).1;
+            let mut end = axes(self.horizontal, strip.dimensions()).1;
 
             // 直接从原始条带采样缩略图
             // 不需要先合成完整长图再执行 resize
             for v in 0..pspan {
-                let src_v = (u64::from(v) * u64::from(self.length()) / u64::from(pspan)) as u32;
+                let src_v = source(v, span, pspan);
 
                 while src_v >= end {
                     strip = strips.next().unwrap();
 
                     start = end;
-                    end += dimensions(strip, self.horizontal).1;
+                    end += axes(self.horizontal, strip.dimensions()).1;
                 }
 
                 let local = src_v - start;
 
                 for u in 0..pcross {
-                    let src_u =
-                        (u64::from(u) * self.features.cross as u64 / u64::from(pcross)) as u32;
-
-                    if self.horizontal {
-                        preview.put_pixel(v, u, *strip.get_pixel(local, src_u));
-                    } else {
-                        preview.put_pixel(u, v, *strip.get_pixel(src_u, local));
-                    }
+                    let (x, y) = axes(self.horizontal, (u, v));
+                    let (sx, sy) = axes(self.horizontal, (source(u, cross, pcross), local));
+                    preview.put_pixel(x, y, *strip.get_pixel(sx, sy));
                 }
             }
 
@@ -1195,63 +1157,24 @@ mod stitch {
         }
     }
 
-    // ---------- 快速位移投票 ----------
-
-    // 记录每个有纹理的行哈希及出现次数
-    // 重复行不参与精确投票，防止空白或重复内容干扰
-    fn unique_lines(features: &Features) -> HashMap<u64, (usize, u32)> {
-        let mut map = HashMap::with_capacity(features.span);
-
-        for (i, line) in features.lines.iter().enumerate() {
-            if !line.textured {
-                continue;
-            }
-
-            map.entry(line.hash)
-                .and_modify(|v: &mut (usize, u32)| v.1 += 1)
-                .or_insert((i, 1));
-        }
-
-        map
+    // 两个方向的采样都跳过两端各两个像素。
+    fn samples(span: u32, limit: u32) -> impl Iterator<Item = usize> + Clone {
+        let inner = span - 4;
+        let count = inner.min(limit);
+        (0..count).map(move |i| (2 + i * inner / count) as usize)
     }
 
-    fn exact_votes(old: &Features, new: &Features, reach: i32) -> Vec<u32> {
-        let a = unique_lines(old);
-        let b = unique_lines(new);
-
-        let mut votes = vec![0u32; (reach * 2 + 1) as usize];
-
-        for (hash, (new_pos, count)) in b {
-            if count == 1
-                && let Some(&(old_pos, 1)) = a.get(&hash)
-            {
-                let shift = old_pos as i32 - new_pos as i32;
-                if shift.abs() <= reach {
-                    votes[(shift + reach) as usize] += 1;
-                }
-            }
-        }
-
-        votes
-    }
-
-    // 粗匹配和像素复核都跳过重叠区域两端各两行。
     fn sample_rows(span: usize, shift: i32, limit: u32) -> impl Iterator<Item = (usize, usize)> {
-        let inner = span as u32 - shift.unsigned_abs() - 4;
-        let rows = inner.min(limit);
-        let a0 = shift.max(0) as usize;
-        let b0 = (-shift).max(0) as usize;
-        (0..rows).map(move |j| {
-            let v = (2 + j * inner / rows) as usize;
-            (a0 + v, b0 + v)
-        })
+        let a = shift.max(0) as usize;
+        let b = (-shift).max(0) as usize;
+        samples(span as u32 - shift.unsigned_abs(), limit).map(move |v| (a + v, b + v))
     }
 
     fn coarse_score(old: &Features, new: &Features, shift: i32) -> f32 {
         let mut error = 0u32;
         let mut count = 0u32;
 
-        for (i, j) in sample_rows(old.span, shift, new.samples) {
+        for (i, j) in sample_rows(old.lines.len(), shift, new.samples) {
             let a = &old.lines[i];
             let b = &new.lines[j];
 
@@ -1261,8 +1184,8 @@ mod stitch {
 
             for (&x, &y) in a.values.iter().zip(&b.values) {
                 error += u32::from(x.abs_diff(y));
-                count += 1;
             }
+            count += FEATURE_SIZE as u32;
         }
 
         if count < (FEATURE_SIZE * 4) as u32 {
@@ -1272,32 +1195,18 @@ mod stitch {
         error as f32 / count as f32
     }
 
-    // ---------- 像素级复核 ----------
-
-    fn verify(old: &Features, new: &Features, shift: i32) -> f32 {
-        let cross = old.cross as u32;
-        let cols = (cross - 4).min(new.samples * 2);
-
+    fn verify(old: &Pixels, new: &Features, shift: i32) -> f32 {
+        let cross = old.cross;
+        let cols = samples(cross as u32, new.samples * 2);
         let mut error = 0u32;
         let mut count = 0u32;
-
-        for (a, b) in sample_rows(old.span, shift, new.samples * 3) {
-            let arow = a * old.cross;
-            let brow = b * new.cross;
-
-            for i in 0..cols {
-                let u = (2 + i * (cross - 4) / cols) as usize;
-
-                let ai = arow + u;
-                let bi = brow + u;
-
-                if old.edge[ai].max(new.edge[bi]) < MIN_TEXTURE {
-                    continue;
+        for (a, b) in sample_rows(new.lines.len(), shift, new.samples * 3) {
+            for u in cols.clone() {
+                let (i, j) = (a * cross + u, b * cross + u);
+                if old.edge[i].max(new.pixels.edge[j]) >= MIN_TEXTURE {
+                    error += u32::from(old.gray[i].abs_diff(new.pixels.gray[j]).min(64));
+                    count += 1;
                 }
-
-                error += u32::from(old.gray[ai].abs_diff(new.gray[bi]).min(64));
-
-                count += 1;
             }
         }
 
@@ -1311,46 +1220,31 @@ mod stitch {
     // ---------- 位移搜索入口 ----------
 
     fn find_shift(old: &Features, new: &Features, predicted: i32) -> Option<i32> {
-        let span = old.span as u32;
-
+        let span = old.lines.len() as u32;
         let reach = (span - (span / 4).max(MIN_OVERLAP)) as i32;
-
         let predicted = predicted.clamp(-reach, reach);
 
-        // 第一阶段：
-        // 利用相同像素行的哈希直接投票
-        // 常规静态网页或文档优先走这条路径
-        let votes = exact_votes(old, new, reach);
-
-        let (best_index, best_votes) =
-            votes.iter().copied().enumerate().max_by_key(|&(i, n)| {
-                let d = i as i32 - reach;
-
-                (n, -(d - predicted).abs())
-            })?;
-
-        let best_shift = best_index as i32 - reach;
-
-        let second_votes = votes
+        // 优先用唯一纹理行投票。票数相同时选最接近预测位移的候选。
+        let reference = old
+            .unique
             .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != best_index)
-            .map(|(_, &n)| n)
-            .max()
-            .unwrap_or(0);
+            .filter_map(|(&hash, &pos)| Some((pos?, hash)));
+        let mut votes = new.votes(reference, -reach..=reach);
+        let best_index =
+            (0..votes.len()).max_by_key(|&i| (votes[i], -(i as i32 - reach - predicted).abs()))?;
+        let best_shift = best_index as i32 - reach;
+        let best_votes = votes.swap_remove(best_index);
+        let second_votes = votes.into_iter().max().unwrap_or_default();
 
-        // 最佳候选必须具备明显优势，
-        // 然后只需要进行一次像素级验证
+        // 票数有明显优势时只需复核一次。
         if best_votes >= MIN_VOTES
             && best_votes >= second_votes * 2 + 4
-            && verify(old, new, best_shift) <= MAX_ERROR
+            && verify(&old.pixels, new, best_shift) <= MAX_ERROR
         {
             return Some(best_shift);
         }
 
-        // 第二阶段：
-        // 精确匹配失败时，使用预计算的一维特征
-        // 兼顾动态内容、轻微渲染变化和反向滚动
+        // 用行特征筛选候选，兼顾动态内容和反向滚动。
         let mut ranked: Vec<(i32, f32)> = (-reach..=reach)
             .map(|d| (d, coarse_score(old, new, d)))
             .filter(|(_, cost)| cost.is_finite())
@@ -1361,31 +1255,26 @@ mod stitch {
                 .then_with(|| (a.0 - predicted).abs().cmp(&(b.0 - predicted).abs()))
         });
 
-        // 第三阶段：
-        // 只对少量候选执行原始像素复核
+        // 只复核排名靠前、投票胜出及历史位移附近的候选。
         let mut candidates: Vec<i32> = ranked
             .iter()
             .take(MAX_CANDIDATES)
             .map(|&(d, _)| d)
             .collect();
 
-        // 保留哈希投票候选及历史位移附近的候选
         candidates.push(best_shift);
-
         for center in [0, predicted, -predicted] {
-            for delta in -2..=2 {
-                let d = center + delta;
-
-                if d.abs() <= reach {
-                    candidates.push(d);
-                }
-            }
+            candidates.extend((center - 2).max(-reach)..=(center + 2).min(reach));
         }
 
         candidates.sort_unstable();
         candidates.dedup();
 
-        best_match(candidates.into_iter().map(|d| (d, verify(old, new, d))))
+        best_match(
+            candidates
+                .into_iter()
+                .map(|d| (d, verify(&old.pixels, new, d))),
+        )
     }
 
     // 相邻帧位移和全局位置使用相同的误差与歧义阈值，只需保留最低的两个分数。
@@ -1409,14 +1298,6 @@ mod stitch {
 
     // ---------- 通用图像操作 ----------
 
-    fn dimensions(image: &RgbaImage, horizontal: bool) -> (u32, u32) {
-        if horizontal {
-            (image.height(), image.width())
-        } else {
-            image.dimensions()
-        }
-    }
-
     fn section(image: &RgbaImage, start: u32, length: u32, horizontal: bool) -> RgbaImage {
         if horizontal {
             imageops::crop_imm(image, start, 0, length, image.height()).to_image()
@@ -1425,7 +1306,7 @@ mod stitch {
         }
     }
 
-    pub(super) const LIMIT_REACHED: &str = "已达到长截图大小限制，请先复制、保存或贴图";
+    pub(super) const LIMIT_REACHED: &str = "已达上限，请复制、保存或贴图";
 
     // 垂直于滚动方向的边长固定，将总像素限制折算为可拼接的最大长度。
     pub(super) fn check_size(cross: u32, span: u32, limit: u32) -> Result<u32, &'static str> {

@@ -29,9 +29,9 @@ pub(super) fn installed(dir: &Path) -> bool {
         .all(|&(name, size)| complete(&dir.join(name), size))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn download(dir: &Path, mut progress: impl FnMut(i32)) -> Result<()> {
-    use crate::http::GITHUB_REPO;
+    use crate::platform::http::GITHUB_REPO;
     use std::io::Write;
     fs::create_dir_all(dir.join("small"))?;
     let total: u64 = FILES.iter().map(|f| f.1).sum();
@@ -46,16 +46,17 @@ fn download(dir: &Path, mut progress: impl FnMut(i32)) -> Result<()> {
         let url =
             format!("{GITHUB_REPO}/dfcf9c85598d568d4257f840cfd84f5df5011b4e/assets/ocr/{name}");
         let mut file = tempfile::Builder::new().suffix(".part").tempfile_in(dir)?;
-        let received = crate::http::get("raw.githubusercontent.com", &url, size, |data, _, _| {
-            file.write_all(data)?;
-            done += data.len() as u64;
-            let percent = (done * 100 / total).min(99) as i32;
-            if percent > last {
-                progress(percent);
-                last = percent;
-            }
-            Ok(())
-        })?;
+        let received =
+            crate::platform::http::get("raw.githubusercontent.com", &url, size, |data, _, _| {
+                file.write_all(data)?;
+                done += data.len() as u64;
+                let percent = (done * 100 / total).min(99) as i32;
+                if percent > last {
+                    progress(percent);
+                    last = percent;
+                }
+                Ok(())
+            })?;
         if received != size {
             return Err(format!("{name} 文件大小不符，请重新下载").into());
         }
@@ -64,7 +65,7 @@ fn download(dir: &Path, mut progress: impl FnMut(i32)) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn download(dir: &Path, _: impl FnMut(i32)) -> Result<()> {
     Err(format!("请手动将模型放入 {}", dir.display()).into())
 }
@@ -152,7 +153,7 @@ fn ask(parent: Option<&Settings>, action: impl FnOnce() + 'static) {
     crate::settings::prompt(
         parent,
         "OCR 识别模型",
-        "下载约 30.65 MB 的模型后即可离线识别文字。现在下载吗？",
+        "下载离线模型（约 30.65 MB）？",
         "下载模型",
         false,
         action,
@@ -203,7 +204,7 @@ pub fn bind(ui: &Settings) {
             crate::settings::prompt(
                 ui.as_ref(),
                 "OCR 识别模型",
-                "删除本地 OCR 模型？下次使用文字识别时需要重新下载。",
+                "删除模型？下次识别需重新下载。",
                 "删除模型",
                 true,
                 || {
@@ -217,6 +218,6 @@ pub fn bind(ui: &Settings) {
     });
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 #[path = "tests/models.rs"]
 mod tests;

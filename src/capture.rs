@@ -1,5 +1,5 @@
 use crate::annotation::{self, Editor};
-use crate::utils::{capture_bounds, crop_image, image_for_ui, model, notify, save_image_dialog};
+use crate::utils::{capture_bounds, crop_image, model, notify, pixels_for_ui, save_image_dialog};
 use crate::{AppTray, Capture, Result};
 
 use slint::winit_030::WinitWindowAccessor;
@@ -10,11 +10,57 @@ use std::{
     rc::Rc,
 };
 
-use xcap::Monitor;
+use xcap::{Monitor, image::RgbaImage};
 
 mod qr;
-#[cfg(windows)]
-mod snap;
+#[cfg(any(windows, target_os = "linux"))]
+use crate::platform::snap;
+
+struct Snapshot {
+    id: u32,
+    #[cfg(not(target_os = "linux"))]
+    bounds: (i32, i32, u32, u32),
+    #[cfg(windows)]
+    scale: f32,
+    pixels: SharedPixelBuffer<Rgba8Pixel>,
+    image: RgbaImage,
+}
+
+impl Snapshot {
+    fn take(monitor: Monitor) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let (x, y, width, height) = (
+            monitor.x()?,
+            monitor.y()?,
+            monitor.width()?,
+            monitor.height()?,
+        );
+        #[cfg(windows)]
+        let image = match crate::platform::record::hdr::HdrCapture::open(
+            (x, y),
+            (width, height),
+            [0, 0, width, height],
+        ) {
+            Some(source) => source.current_frame()?,
+            None => monitor.capture_image()?,
+        };
+        #[cfg(not(windows))]
+        let image = monitor.capture_image()?;
+        Ok(Self {
+            id: monitor.id()?,
+            #[cfg(not(target_os = "linux"))]
+            bounds: (x, y, width, height),
+            #[cfg(windows)]
+            scale: monitor.scale_factor()?,
+            pixels: pixels_for_ui(&image),
+            image,
+        })
+    }
+
+    fn all() -> Result<Vec<Self>> {
+        Monitor::all()?.into_iter().map(Self::take).collect()
+    }
+}
 
 struct Screen {
     ui: Capture,
@@ -27,11 +73,11 @@ struct Session {
     pins: Rc<crate::pin::Manager>,
     clipboard: Rc<RefCell<arboard::Clipboard>>,
     scroll: Rc<crate::scroll::Active>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     recorder: Rc<crate::record::Recorder>,
     ocr: Rc<RefCell<Option<crate::OcrWindow>>>,
     busy: Cell<bool>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     selection: Cell<Option<crate::settings::input::Selection>>,
 }
 
@@ -47,11 +93,11 @@ pub fn init(
         scroll: Rc::default(),
         pins,
         clipboard,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         recorder: Rc::default(),
         ocr: Rc::default(),
         busy: Cell::default(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         selection: Cell::default(),
     });
     bind(primary);
@@ -60,7 +106,7 @@ pub fn init(
         .borrow_mut()
         .push(Screen::new(primary.clone_strong(), &session));
     let bind = Rc::new(bind);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let recorder = session.recorder.clone();
         app.set_audio_supported(true);
@@ -87,17 +133,12 @@ pub fn init(
         {
             return;
         }
-        #[cfg(windows)]
-        if session.recorder.is_active() {
-            return;
-        }
-
         session.busy.set(true);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let selection = crate::settings::input::Selection::begin();
         let (s, bind) = (session.clone(), bind.clone());
         if let Err(e) = slint::spawn_local(async move {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             s.selection.set(Some(selection));
             if let Err(e) = s.open(quick, &*bind).await {
                 s.close_others(None);
@@ -114,18 +155,35 @@ pub fn init(
 
 impl Session {
     async fn open(self: &Rc<Self>, quick: bool, bind: &impl Fn(&Capture)) -> Result<()> {
-        let monitors = Monitor::all()?;
-        if monitors.is_empty() {
+        let primary = self.screens.borrow()[0].clone();
+        #[cfg(any(windows, target_os = "linux"))]
+        let (snapshots, picker) = {
+            let mode = primary.ui.get_snap_mode();
+            let capture = move || -> Result<_> {
+                let picker =
+                    (!quick && matches!(mode, 0 | 1)).then(|| snap::Picker::new(mode == 0));
+                Ok((Snapshot::all()?, picker))
+            };
+            // 录制期间用一个短时线程枚举窗口、抓取各屏并拷贝像素，避免阻塞工具栏。
+            if self.recorder.is_active() {
+                let (tx, rx) = futures_channel::oneshot::channel();
+                std::thread::Builder::new()
+                    .name("zhuoque-snapshot".into())
+                    .spawn(move || {
+                        let _ = tx.send(capture().map_err(|e| e.to_string()));
+                    })?;
+                rx.await.map_err(|_| "截图线程异常退出")??
+            } else {
+                capture()?
+            }
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let snapshots = Snapshot::all()?;
+        if snapshots.is_empty() {
             return Err("未找到显示器".into());
         }
-        let primary = self.screens.borrow()[0].clone();
-        #[cfg(windows)]
-        let picker = match primary.ui.get_snap_mode() {
-            mode @ 0..=1 if !quick => Some(snap::Picker::new(mode == 0)),
-            _ => None,
-        };
         // 复用原窗口，其余屏幕只在本次框选期间创建窗口。
-        for (i, monitor) in monitors.iter().enumerate() {
+        for (i, snapshot) in snapshots.into_iter().enumerate() {
             let screen = if i == 0 {
                 primary.clone()
             } else {
@@ -144,27 +202,24 @@ impl Session {
             };
             let overlay = &screen.ui;
             let window = overlay.window();
-            window.winit_window().await?;
-            let (x, y) = (monitor.x()?, monitor.y()?);
-            let (width, height) = (monitor.width()?, monitor.height()?);
-            #[cfg(windows)]
+            let _native = window.winit_window().await?;
+            screen.id.set(snapshot.id);
+            #[cfg(target_os = "linux")]
+            let (x, y, width, height) =
+                crate::platform::display::prepare_capture(&_native, screen.id.get())?;
+            #[cfg(not(target_os = "linux"))]
+            let (x, y, width, height) = snapshot.bounds;
+            #[cfg(any(windows, target_os = "linux"))]
             {
-                use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::*};
-                window.with_winit_window(crate::utils::prepare_tool_window);
-                let pt = POINT { x, y };
+                #[cfg(windows)]
+                crate::platform::prepare_tool_window(&_native);
                 if let Some(picker) = &picker {
                     picker.bind(overlay, x, y, width, height);
                 }
-                let mut info = MONITORINFO {
-                    cbSize: size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if unsafe {
-                    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info)
-                } != 0
-                {
+                #[cfg(windows)]
+                if let Some(info) = crate::platform::display::monitor_at(x, y) {
                     let (s, w) = (info.rcMonitor, info.rcWork);
-                    let scale = monitor.scale_factor()?;
+                    let scale = snapshot.scale;
                     overlay.set_work_left((w.left - s.left) as f32 / scale);
                     overlay.set_work_top((w.top - s.top) as f32 / scale);
                     overlay.set_work_right((s.right - w.right) as f32 / scale);
@@ -183,22 +238,13 @@ impl Session {
                 window.set_size(slint::PhysicalSize::new(width, height));
             }
 
-            screen.id.set(monitor.id()?);
+            // 只排除录音、录屏入口，其他截图工具不受录制状态影响。
+            #[cfg(any(windows, target_os = "linux"))]
+            overlay.set_record_supported(!self.recorder.is_active());
             overlay.set_quick(quick);
             overlay.invoke_reset();
-            #[cfg(windows)]
-            let image = match crate::record_native::hdr::HdrCapture::open(
-                (x, y),
-                (width, height),
-                [0, 0, width, height],
-            ) {
-                Some(source) => source.current_frame()?,
-                None => monitor.capture_image()?,
-            };
-            #[cfg(not(windows))]
-            let image = monitor.capture_image()?;
-            overlay.set_snapshot(image_for_ui(&image));
-            screen.editor.replace(Some(Editor::new(image)));
+            overlay.set_snapshot(Image::from_rgba8(snapshot.pixels));
+            screen.editor.replace(Some(Editor::new(snapshot.image)));
         }
         // 所有快照就绪后再显示，避免把其它截图窗口拍进去。
         for screen in self.screens.borrow().iter() {
@@ -214,7 +260,7 @@ impl Session {
             if keep.is_some_and(|k| Rc::ptr_eq(k, s)) {
                 return true;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             s.ui.on_probe(|_, _| {});
             if s.ui.window().is_visible() {
                 let _ = s.ui.hide();
@@ -228,7 +274,7 @@ impl Session {
             s.ui.invoke_reset_edit();
             true
         });
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if keep.is_none() {
             self.selection.take();
         }
@@ -279,9 +325,9 @@ impl Screen {
             let active = session.clone();
             if let Err(e) = slint::spawn_local(async move {
                 let result = match record {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     Some(true) => session.recorder.open_audio().await,
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     Some(false) => session.recorder.start(&s.ui, original.dimensions()).await,
                     _ => {
                         crate::scroll::Manager::start(
@@ -305,9 +351,8 @@ impl Screen {
                 notify(title, &e.to_string());
             }
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
-            overlay.set_record_supported(true);
             let launch = launch.clone();
             overlay.on_record_request(move |audio| launch(Some(audio)));
         }

@@ -53,7 +53,7 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> windows_core::BOO
     true.into()
 }
 
-pub(super) struct Picker {
+pub(crate) struct Picker {
     windows: Vec<(isize, RECT)>,
     tx: Option<mpsc::Sender<Query>>,
     serial: AtomicUsize,
@@ -208,7 +208,7 @@ impl Node {
 }
 
 fn inspect(rx: mpsc::Receiver<Query>) -> crate::Result<()> {
-    let _runtime = crate::utils::WinRt::new(RO_INIT_MULTITHREADED)?;
+    let _runtime = crate::platform::WinRt::new(RO_INIT_MULTITHREADED)?;
     unsafe {
         let automation: IUIAutomation2 =
             CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;

@@ -67,7 +67,7 @@ export component DownloadProgress inherits Rectangle {
 export component SettingRow inherits Rectangle {
     in property <string> title;
     in property <string> hint;
-    height: 74 * Theme.unit;
+    height: (root.hint == "" ? 54 : 74) * Theme.unit;
     background: Theme.surface;
     border-radius: 10 * Theme.unit;
     border-color: Theme.divider;
@@ -78,7 +78,7 @@ export component SettingRow inherits Rectangle {
         padding-right: 18 * Theme.unit;
         cross-axis-alignment: center;
 
-        VerticalLayout {
+        if root.title != "" || root.hint != "": VerticalLayout {
             alignment: center;
             spacing: 5 * Theme.unit;
 
@@ -94,7 +94,7 @@ export component SettingRow inherits Rectangle {
             }
         }
 
-        Rectangle {
+        if root.title != "" || root.hint != "": Rectangle {
             horizontal-stretch: 1;
         }
 

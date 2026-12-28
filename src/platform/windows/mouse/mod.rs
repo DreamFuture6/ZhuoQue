@@ -11,7 +11,7 @@ use crate::{
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, LazyLock, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -25,7 +25,6 @@ use windows_sys::{
     core::w,
 };
 
-#[path = "overlay.rs"]
 mod overlay;
 
 pub fn set_color(color: u32) {
@@ -307,17 +306,12 @@ struct Stroke {
     released: Option<Instant>,
 }
 
-pub(crate) fn monitor(pt: POINT) -> Option<(isize, RECT)> {
+fn monitor(pt: POINT) -> Option<(isize, RECT)> {
     let handle = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-    Some((handle as isize, monitor_rect(handle)?))
-}
-
-fn monitor_rect(handle: HMONITOR) -> Option<RECT> {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    (unsafe { GetMonitorInfoW(handle, &mut info) } != 0).then_some(info.rcMonitor)
+    Some((
+        handle as isize,
+        crate::platform::display::monitor_info(handle)?.rcMonitor,
+    ))
 }
 
 fn allowed(config: &Config, target: HWND, exe: &str) -> bool {
@@ -331,7 +325,7 @@ fn allowed(config: &Config, target: HWND, exe: &str) -> bool {
 fn ignores_mouse(hwnd: HWND) -> bool {
     unsafe {
         !GetPropW(hwnd, w!("ZhuoQue.Pin")).is_null()
-            || !GetPropW(hwnd, crate::utils::IGNORE_MOUSE).is_null()
+            || !GetPropW(hwnd, crate::platform::IGNORE_MOUSE).is_null()
     }
 }
 
@@ -429,21 +423,16 @@ struct Shake {
 }
 
 impl Shake {
-    fn begin(pt: POINT) -> Option<Self> {
-        // 只跟踪从资源管理器或桌面的文件视图开始的左键拖动。
+    fn from_file_view(pt: POINT) -> bool {
+        // 仅在识别到摇动后查询窗口，普通左键按下和拖动不访问资源管理器。
         let mut hwnd = unsafe { WindowFromPoint(pt) };
         while !hwnd.is_null() {
             if window_class(hwnd) == "SHELLDLL_DefView" {
-                return Some(Self {
-                    anchor: pt,
-                    direction: 0,
-                    turns: 0,
-                    start: Instant::now(),
-                });
+                return true;
             }
             hwnd = unsafe { GetAncestor(hwnd, GA_PARENT) };
         }
-        None
+        false
     }
 
     fn moved(&mut self, pt: POINT) -> bool {
@@ -470,6 +459,7 @@ impl Shake {
 
 #[derive(Default)]
 struct Zones {
+    left: Option<POINT>,
     shake: Option<Shake>,
     corner: Option<(i32, i32, usize)>, // 屏幕原点和角落编号
     middle: bool,
@@ -483,12 +473,29 @@ fn blocks_switch(hwnd: HWND, screen: RECT) -> bool {
         && (unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & OVERLAY) != OVERLAY
 }
 
+pub(crate) fn fullscreen_active() -> bool {
+    use windows_sys::Win32::UI::Shell::{
+        QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    };
+    let hwnd = unsafe { GetForegroundWindow() };
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+    if crate::platform::display::monitor_info(monitor)
+        .is_some_and(|info| blocks_switch(hwnd, info.rcMonitor))
+    {
+        return true;
+    }
+    // 独占游戏切换分辨率时，前台窗口的客户区未必能覆盖当前桌面矩形。
+    let mut state = 0;
+    unsafe {
+        SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN
+    }
+}
+
 // 为现有触发角保留相同范围。
 pub(crate) fn can_switch_screen(pt: POINT) -> bool {
-    monitor(pt).is_some_and(|(_, screen)| {
-        Zones::default().hit(screen, pt, WM_MOUSEMOVE, 0).is_none()
-            && !blocks_switch(unsafe { GetForegroundWindow() }, screen)
-    })
+    monitor(pt)
+        .is_some_and(|(_, screen)| Zones::default().hit(screen, pt, WM_MOUSEMOVE, 0).is_none())
+        && !fullscreen_active()
 }
 
 impl Zones {
@@ -563,6 +570,7 @@ impl State {
     fn selecting(&mut self, active: bool) {
         self.selecting = active;
         if active {
+            self.zones.left = None;
             self.zones.shake = None;
             self.zones.wheel = None;
             if let Some(stroke) = self.stroke.take() {
@@ -657,16 +665,30 @@ impl State {
             WM_MBUTTONUP => return std::mem::take(&mut self.zones.middle),
             WM_RBUTTONUP if std::mem::take(&mut self.cancelled) => return true,
             _ if self.selecting => return false,
-            WM_LBUTTONDOWN if self.config.shake_enabled() => self.zones.shake = Shake::begin(pt),
-            WM_LBUTTONUP => self.zones.shake = None,
-            WM_MOUSEMOVE if self.zones.shake.as_mut().is_some_and(|s| s.moved(pt)) => {
+            WM_LBUTTONDOWN => {
+                self.zones.left = Some(pt);
+                self.zones.shake = self.config.shake_enabled().then(|| Shake {
+                    anchor: pt,
+                    direction: 0,
+                    turns: 0,
+                    start: Instant::now(),
+                });
+            }
+            WM_LBUTTONUP => {
+                self.zones.left = None;
+                self.zones.shake = None;
+            }
+            WM_MOUSEMOVE if self.zones.left.is_some() => {
+                if !self.zones.shake.as_mut().is_some_and(|s| s.moved(pt)) {
+                    return false;
+                }
                 self.zones.shake = None;
                 // 文件拖放由 OLE 捕获鼠标，排除文件视图本身的框选操作。
                 let mut info = GUITHREADINFO {
                     cbSize: size_of::<GUITHREADINFO>() as u32,
                     ..Default::default()
                 };
-                if self.config.shake_enabled()
+                if self.zones.left.is_some_and(Shake::from_file_view)
                     && unsafe { GetGUIThreadInfo(0, &mut info) } != 0
                     && !info.hwndCapture.is_null()
                     && !matches!(
@@ -729,7 +751,7 @@ unsafe extern "system" fn mouse_proc(code: i32, msg: WPARAM, data: LPARAM) -> LR
             )
         {
             let event = &*(data as *const MSLLHOOKSTRUCT);
-            if event.flags & LLMHF_INJECTED == 0
+            if accepts_mouse(event)
                 && STATE.with(|s| {
                     s.try_borrow_mut().ok().is_some_and(|mut state| {
                         state.as_mut().is_some_and(|s| {
@@ -745,7 +767,21 @@ unsafe extern "system" fn mouse_proc(code: i32, msg: WPARAM, data: LPARAM) -> LR
     }
 }
 
-pub(crate) fn mouse(mi: MOUSEINPUT) -> INPUT {
+// Windows 鼠标钩子可能只收到 dwExtraInfo 的低 32 位，零值留给普通点击回放。
+static KVM_MOUSE_TAG: LazyLock<usize> =
+    LazyLock::new(|| getrandom::u32().unwrap_or(0x5a514b4d).max(1) as usize);
+
+fn accepts_mouse(event: &MSLLHOOKSTRUCT) -> bool {
+    event.flags & LLMHF_INJECTED == 0
+        || (event.dwExtraInfo == *KVM_MOUSE_TAG && event.flags & LLMHF_LOWER_IL_INJECTED == 0)
+}
+
+pub(crate) fn kvm_mouse(mut mi: MOUSEINPUT) -> INPUT {
+    mi.dwExtraInfo = *KVM_MOUSE_TAG;
+    mouse(mi)
+}
+
+fn mouse(mi: MOUSEINPUT) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi },
@@ -859,6 +895,10 @@ fn system(arg: &str, monitor: isize) -> Result<()> {
         "VolumeUp" => VK_VOLUME_UP,
         "VolumeDown" => VK_VOLUME_DOWN,
         "Mute" => VK_VOLUME_MUTE,
+        "Explorer" => {
+            Command::new("explorer.exe").spawn()?;
+            return Ok(());
+        }
         "Sleep" => return sleep_pc(),
         "Lock" => {
             return if unsafe { LockWorkStation() } != 0 {
@@ -868,12 +908,7 @@ fn system(arg: &str, monitor: isize) -> Result<()> {
             };
         }
         "BrightnessUp" | "BrightnessDown" => {
-            let up = arg == "BrightnessUp";
-            thread::Builder::new().spawn(move || {
-                if !brightness(monitor as HMONITOR, up) {
-                    notify("亮度调节失败", "请检查显示器是否支持亮度控制及 DDC/CI");
-                }
-            })?;
+            BRIGHTNESS.send((monitor, if arg == "BrightnessUp" { 1 } else { -1 }))?;
             return Ok(());
         }
         _ => {
@@ -903,74 +938,92 @@ fn system(arg: &str, monitor: isize) -> Result<()> {
     Ok(())
 }
 
-fn monitor_instance(monitor: HMONITOR) -> Option<String> {
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    let mut device = DISPLAY_DEVICEW {
-        cb: size_of::<DISPLAY_DEVICEW>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        if GetMonitorInfoW(monitor, &mut info.monitorInfo) == 0 {
-            return None;
-        }
-        for i in 0.. {
-            if EnumDisplayDevicesW(
-                info.szDevice.as_ptr(),
-                i,
-                &mut device,
-                EDD_GET_DEVICE_INTERFACE_NAME,
-            ) == 0
-            {
-                break;
+// 每块屏幕合并一轮滚轮刻度，串行读写亮度，避免并发写回旧值。
+static BRIGHTNESS: LazyLock<mpsc::Sender<(isize, i32)>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut pending = std::collections::HashMap::new();
+        while let Ok(first) = rx.recv() {
+            thread::sleep(Duration::from_millis(40));
+            for (monitor, step) in std::iter::once(first).chain(rx.try_iter()) {
+                *pending.entry(monitor).or_insert(0i32) += step;
             }
-            if device.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 {
-                let path = String::from_utf16_lossy(&device.DeviceID);
-                let (id, _) = path.strip_prefix(r"\\?\")?.split_once("#{")?;
-                return Some(id.replace('#', "\\"));
+            for (monitor, steps) in pending.drain() {
+                if steps != 0 {
+                    crate::utils::notify_error(
+                        "亮度调节失败",
+                        brightness(monitor as HMONITOR, steps),
+                    );
+                }
             }
         }
-    }
-    None
+    });
+    tx
+});
+
+fn brightness_level(current: u32, min: u32, max: u32, steps: i32) -> u32 {
+    let delta = i64::from((max - min).div_ceil(10)) * i64::from(steps);
+    (i64::from(current) + delta).clamp(min.into(), max.into()) as u32
 }
 
-fn brightness(monitor: HMONITOR, up: bool) -> bool {
+fn brightness(monitor: HMONITOR, steps: i32) -> Result<()> {
+    use crate::platform::display::{DisplayTarget, monitor_info};
     use std::{os::windows::process::CommandExt, process::Command};
-    use windows_sys::Win32::Devices::Display::*;
+    use windows_sys::Win32::Devices::Display::{GetVCPFeatureAndVCPFeatureReply as read_vcp, *};
+    let screen = monitor_info(monitor).ok_or("显示器已断开")?.rcMonitor;
+    let target = DisplayTarget::at((screen.left, screen.top));
+    // 内置屏直接调背光。部分驱动会接受白点或 VCP 写入，但面板亮度不变。
+    let internal = target.as_ref().is_some_and(DisplayTarget::internal);
+    let hdr = target.as_ref().filter(|d| !internal && d.hdr());
+    if let Some(display) = hdr
+        && let Some(current) = display.white_level()
+    {
+        let level = brightness_level(current, 1000, 6000, steps);
+        if level == current || display.set_white_level(level) {
+            return Ok(());
+        }
+    }
     unsafe {
         let mut count = 0;
         if GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) != 0 && count > 0 {
             let mut list = vec![PHYSICAL_MONITOR::default(); count as usize];
             if GetPhysicalMonitorsFromHMONITOR(monitor, count, list.as_mut_ptr()) != 0 {
                 let ok = list.iter().any(|m| {
-                    let (mut min, mut cur, mut max) = (0, 0, 0);
+                    const LUMINANCE: u8 = 0x10;
                     let h = m.hPhysicalMonitor;
-                    if GetMonitorBrightness(h, &mut min, &mut cur, &mut max) == 0 || max <= min {
+                    let (mut min, mut cur, mut max) = (0, 0, 0);
+                    let vcp = !internal
+                        && hdr.is_none()
+                        && read_vcp(h, LUMINANCE, null_mut(), &mut cur, &mut max) != 0
+                        && max > 0;
+                    if !vcp
+                        && (GetMonitorBrightness(h, &mut min, &mut cur, &mut max) == 0
+                            || max <= min)
+                    {
                         return false;
                     }
-                    let step = (max - min).div_ceil(10);
-                    SetMonitorBrightness(
-                        h,
-                        if up {
-                            cur.saturating_add(step).min(max)
-                        } else {
-                            cur.saturating_sub(step).max(min)
-                        },
-                    ) != 0
+                    // 写入失败时用系统接口重试同一目标值，避免重复增减。
+                    let value = brightness_level(cur, min, max, steps);
+                    value == cur
+                        || vcp && SetVCPFeature(h, LUMINANCE, value) != 0
+                        || SetMonitorBrightness(h, value) != 0
                 });
                 DestroyPhysicalMonitors(count, list.as_ptr());
                 if ok {
-                    return true;
+                    return Ok(());
                 }
             }
         }
     }
-    // WMI 只匹配目标实例，外接屏不支持 DDC/CI 时不能误调内置屏。
-    let id = monitor_instance(monitor);
-    if id.is_none() && unsafe { GetSystemMetrics(SM_CMONITORS) } > 1 {
-        return false;
+    // 单内屏允许驱动的 WMI 名称与显示路径不同，多屏及外接屏仍须匹配目标实例。
+    let single = unsafe { GetSystemMetrics(SM_CMONITORS) } == 1;
+    let id = target
+        .filter(|_| !internal || !single)
+        .and_then(|d| d.instance());
+    if id.is_none() && !single {
+        return Err("无法确定目标显示器".into());
     }
-    let delta = if up { 10 } else { -10 };
+    let delta = steps.clamp(-10, 10) * 10;
     Command::new("powershell.exe").creation_flags(CREATE_NO_WINDOW)
         .env("ZHUOQUE_MONITOR", id.unwrap_or_default())
         .args(["-NoProfile", "-NonInteractive", "-Command"])
@@ -981,7 +1034,9 @@ if ($b.Count -ne 1) {{exit 1}}
 $m=Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightnessMethods -Filter 'Active=true' |
     Where-Object InstanceName -eq $b[0].InstanceName
 exit $m.WmiSetBrightness(0,[Math]::Min(100,[Math]::Max(0,[int]$b[0].CurrentBrightness+({delta})))).ReturnValue"#))
-        .status().is_ok_and(|s| s.success())
+        .status()?.success().then_some(()).ok_or_else(|| {
+            if internal { "无法调节内置屏幕亮度" } else { "请检查显示器的 DDC/CI 设置" }.into()
+        })
 }
 
 fn is_app_window(exe: &str, class: &str) -> bool {
@@ -1042,7 +1097,10 @@ pub fn hotkey(host: Host, action: Action) {
 
 fn run_hotkey(host: Host, action: Action, target: Target, lock: Option<ScreenLock>) {
     let hwnd = target.window as HWND;
-    let screen = monitor_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    let screen = crate::platform::display::monitor_info(unsafe {
+        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    })
+    .map(|info| info.rcMonitor);
     if screen.is_some_and(|screen| fullscreen(hwnd, screen)) {
         return;
     }
@@ -1119,7 +1177,7 @@ fn execute(
                     "Close" => {
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
-                    _ if !GetPropW(hwnd, crate::utils::IGNORE_RESIZE).is_null() => {}
+                    _ if !GetPropW(hwnd, crate::platform::IGNORE_RESIZE).is_null() => {}
                     _ => {
                         let mode = if arg == "Minimize" {
                             SW_MINIMIZE
@@ -1204,6 +1262,7 @@ pub fn app_command(tray: &AppTray, monitor: isize, row: &[String]) -> bool {
             }
             "Internal" => match arg {
                 "Capture" | "OCR" => tray.invoke_capture(arg == "OCR"),
+                "Audio" => tray.invoke_open_audio(),
                 "Settings" => tray.invoke_settings_request(),
                 "Reopen" => tray.invoke_reopen_last_pin(),
                 "CloseAll" => tray.invoke_close_all_request(),

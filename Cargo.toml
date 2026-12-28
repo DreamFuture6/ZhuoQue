@@ -1,6 +1,6 @@
 [package]
 name = "ZhuoQue"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 
 [package.metadata.winresource]
@@ -33,8 +33,8 @@ chrono = "0.4"
 qppocr-core = "0.5.0"
 quircs = "0.10"
 
-[target.'cfg(target_os = "windows")'.dependencies]
-winreg = "0.56"
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+futures-channel = "0.3"
 snow = { version = "0.10.3", default-features = false, features = [
     "std", "use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"
 ] }
@@ -42,8 +42,12 @@ socket2 = "0.6"
 getrandom = { version = "0.4", features = ["std"] }
 spake2 = { version = "0.5.0-pre.0", features = ["getrandom"] }
 zeroize = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.56"
 # 复用 Slint 已使用的矢量光栅化库绘制手势。
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -52,6 +56,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_System_StationsAndDesktops",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Ole",
     "Win32_System_SystemInformation",
     "Win32_System_Shutdown",
@@ -98,6 +103,8 @@ windows = { version = "0.62", features = [
 
     # 音频采集、视频编码、编辑、预览
     "Win32_Media_Audio",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -107,7 +114,16 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["cursor", "randr", "xtest", "xfixes", "screensaver", "xinput", "shape"] }
+libc = "0.2"
+libpulse-binding = "2.30"
+zbus = "5"
+futures-lite = "2"
+xkeysym = "0.2"
+chacha20poly1305 = "0.11"
+sha2 = { version = "0.11", default-features = false }
+url = "2"
+shlex = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -145,3 +161,7 @@ codegen-units = 1
 panic = "abort"
 lto = true
 strip = true
+
+# 仅主程序（含 Slint 生成代码）优先减小体积，依赖保留原有优化等级。
+[profile.release.package.ZhuoQue]
+opt-level = "z"

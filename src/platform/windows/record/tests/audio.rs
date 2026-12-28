@@ -23,7 +23,7 @@ fn audio_only_m4a() -> Result<()> {
     assert_eq!(peak.load(Relaxed), 16384);
     unsafe { writer.Finalize()? };
     drop(writer);
-    let (reader, duration) = crate::record_native::open_video(&path)?;
+    let (reader, duration) = crate::platform::record::open_video(&path)?;
     assert!((4_500_000..6_000_000).contains(&duration), "{duration}");
     let audio = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
     let media = unsafe { reader.GetNativeMediaType(audio, 0)? };

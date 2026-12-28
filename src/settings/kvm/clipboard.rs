@@ -1,17 +1,22 @@
 //! 剪贴板只公布清单。控制端保留源链路，按需转发指定条目的字节区间。
+pub(super) mod drag;
+#[cfg_attr(target_os = "linux", path = "../../platform/linux/clipboard.rs")]
 mod ole;
 mod wire;
 
 use crate::Result;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread,
 };
@@ -20,6 +25,30 @@ pub(super) use wire::Peer;
 const BLOCK: usize = 60 * 1024;
 const MAX_ITEMS: usize = 16384;
 const MAX_LIST: usize = 4 * 1024 * 1024;
+
+// 跨设备只传错误类别，不发送源机路径或系统错误文本。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum ReadError {
+    Expired,
+    Changed,
+    Disconnected,
+    Timeout,
+    Unavailable,
+}
+
+impl std::error::Error for ReadError {}
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Expired => "原文件清单已失效",
+            Self::Changed => "源文件已改变",
+            Self::Disconnected => "文件传输连接已断开",
+            Self::Timeout => "读取文件时网络超时",
+            Self::Unavailable => "源文件不可读，请检查权限或文件是否被占用",
+        })
+    }
+}
+#[cfg(windows)]
 const REPARSE: u32 = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -27,17 +56,23 @@ enum Kind {
     Text,
     Rtf,
     Html,
+    Png,
+    Dib,
     File,
     Folder,
 }
 
 impl Kind {
+    fn is_image(self) -> bool {
+        matches!(self, Self::Png | Self::Dib)
+    }
+
     fn is_path(self) -> bool {
         matches!(self, Self::File | Self::Folder)
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Item {
     kind: Kind,
     size: u64,
@@ -45,7 +80,7 @@ struct Item {
     name: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Offer {
     id: u64,
     items: Vec<Item>,
@@ -128,10 +163,35 @@ impl Offer {
 }
 
 // 绝对路径和文件句柄仅留在源机。读取请求只能引用当次复制的条目编号。
+#[derive(Default)]
 struct Local {
+    data: Vec<Vec<u8>>,
+    #[cfg(windows)]
     sequence: u32,
-    files: Vec<(PathBuf, u64)>,
+    files: Vec<(PathBuf, Stamp)>,
     open: Mutex<Option<(usize, File)>>,
+}
+
+#[cfg(windows)]
+type Stamp = u64;
+#[cfg(target_os = "linux")]
+type Stamp = (u64, u64, i64, i64);
+
+fn stamp(meta: &fs::Metadata) -> Result<Stamp> {
+    #[cfg(windows)]
+    {
+        if meta.file_attributes() & REPARSE != 0 {
+            return Err("不跟随重解析点".into());
+        }
+        Ok(meta.last_write_time())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !meta.is_dir() && !meta.is_file() {
+            return Err("不共享符号链接或特殊文件".into());
+        }
+        Ok((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()))
+    }
 }
 
 impl Local {
@@ -146,22 +206,25 @@ impl Local {
         if items.len() >= MAX_ITEMS || name.encode_utf16().count() >= 260 {
             return Err("超出虚拟文件描述范围".into());
         }
+        #[cfg(target_os = "linux")]
+        let name = {
+            if name.contains('\\') || path.canonicalize()? != path {
+                return Err("不支持该文件路径".into());
+            }
+            name.replace('/', "\\")
+        };
+        #[cfg(windows)]
+        let name = name.to_owned();
         let meta = fs::symlink_metadata(path)?;
-        if meta.file_attributes() & REPARSE != 0 {
-            return Err("不跟随重解析点".into());
-        }
+        let modified = stamp(&meta)?;
         let (kind, size) = if meta.is_dir() {
             (Kind::Folder, 0)
         } else {
             (Kind::File, meta.len())
         };
         *remaining = remaining.checked_sub(size).ok_or("超过剪贴板同步上限")?;
-        items.push(Item {
-            kind,
-            size,
-            name: name.into(),
-        });
-        self.files.push((path.to_owned(), meta.last_write_time()));
+        items.push(Item { kind, size, name });
+        self.files.push((path.to_owned(), modified));
         if meta.is_dir() {
             for entry in fs::read_dir(path)? {
                 self.collect(&entry?.path(), base, items, remaining)?;
@@ -171,31 +234,43 @@ impl Local {
     }
 
     fn read(&self, index: usize, item: &Item, offset: u64, buf: &mut [u8]) -> Result<()> {
+        #[cfg(windows)]
+        if item.kind == Kind::Dib {
+            return ole::read_dib(self.sequence, offset as usize, buf);
+        }
         if !item.kind.is_path() {
-            return ole::read_text(self.sequence, item, offset as usize, buf);
+            let at = offset as usize;
+            buf.copy_from_slice(&self.data[index][at..at + buf.len()]);
+            return Ok(());
         }
         let (path, modified) = &self.files[index];
         let mut open = self.open.lock().unwrap();
         if !matches!(&*open, Some((i,_)) if *i==index) {
+            #[cfg(target_os = "linux")]
+            let file = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            #[cfg(windows)]
             let file = File::options()
                 .read(true)
                 .custom_flags(0x00200000)
                 .open(path)?; // FILE_FLAG_OPEN_REPARSE_POINT
             let meta = file.metadata()?;
-            if meta.file_attributes() & REPARSE != 0
-                || meta.len() != item.size
-                || meta.last_write_time() != *modified
-            {
-                return Err("源文件已改变".into());
+            if meta.len() != item.size || stamp(&meta)? != *modified {
+                return Err(ReadError::Changed.into());
             }
             *open = Some((index, file));
         }
         let file = &open.as_ref().unwrap().1;
         let mut done = 0;
         while done < buf.len() {
+            #[cfg(target_os = "linux")]
+            let n = file.read_at(&mut buf[done..], offset + done as u64)?;
+            #[cfg(windows)]
             let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
             if n == 0 {
-                return Err("源文件已截断".into());
+                return Err(ReadError::Changed.into());
             }
             done += n;
         }
@@ -221,6 +296,64 @@ impl Source {
         matches!(&self.origin,Origin::Remote(w) if w.as_ptr()==Arc::as_ptr(p))
     }
 
+    fn usable(&self) -> bool {
+        match &self.origin {
+            Origin::Local(_) => true,
+            Origin::Remote(w) => w.upgrade().is_some_and(|p| !p.closed.load(Relaxed)),
+        }
+    }
+
+    fn read_at(&self, index: usize, mut offset: u64, buf: &mut [u8]) -> Result<()> {
+        for part in buf.chunks_mut(BLOCK) {
+            let request = Request {
+                id: self.offer.id,
+                item: index as u32,
+                offset,
+                len: part.len() as u32,
+            };
+            self.read(request, part)?;
+            offset += part.len() as u64;
+        }
+        Ok(())
+    }
+
+    // 拖放和 X11 粘贴都只向应用交付顶层路径。清单已由 Offer::size 验证。
+    fn write_files(
+        &self,
+        prefix: &str,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<(tempfile::TempDir, Vec<PathBuf>)> {
+        use std::io::Write;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(prefix);
+        #[cfg(target_os = "linux")]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = builder.tempdir()?;
+        let mut paths = Vec::new();
+        let mut buf = vec![0; BLOCK];
+        for (i, item) in self.offer.items.iter().enumerate() {
+            check()?;
+            let path = dir
+                .path()
+                .join(item.name.replace('\\', std::path::MAIN_SEPARATOR_STR));
+            if item.kind == Kind::Folder {
+                fs::create_dir(&path)?;
+            } else {
+                let mut file = File::create_new(&path)?;
+                for offset in (0..item.size).step_by(BLOCK) {
+                    check()?;
+                    let len = (item.size - offset).min(BLOCK as u64) as usize;
+                    self.read_at(i, offset, &mut buf[..len])?;
+                    file.write_all(&buf[..len])?;
+                }
+            }
+            if !item.name.contains('\\') {
+                paths.push(path);
+            }
+        }
+        Ok((dir, paths))
+    }
+
     fn read(&self, r: Request, buf: &mut [u8]) -> Result<()> {
         let index = r.item as usize;
         let item = self.offer.items.get(index).ok_or("剪贴板条目不存在")?;
@@ -237,7 +370,7 @@ impl Source {
         }
         match &self.origin {
             Origin::Local(local) => local.read(index, item, r.offset, buf),
-            Origin::Remote(w) => w.upgrade().ok_or("源设备已断开")?.fetch(r, buf),
+            Origin::Remote(w) => w.upgrade().ok_or(ReadError::Disconnected)?.fetch(r, buf),
         }
     }
 }
@@ -248,7 +381,10 @@ struct Hub {
     peers: Mutex<Vec<Weak<Peer>>>,
     current: Mutex<Option<Arc<Source>>>,
     incoming: Mutex<Option<Arc<Source>>>,
-    thread: AtomicU32,
+    #[cfg(windows)]
+    thread: std::sync::atomic::AtomicU32,
+    #[cfg(target_os = "linux")]
+    worker: std::sync::OnceLock<thread::Thread>,
     stopped: AtomicBool,
 }
 
@@ -265,7 +401,10 @@ impl Hub {
             peers: Mutex::default(),
             current: Mutex::default(),
             incoming: Mutex::default(),
-            thread: AtomicU32::default(),
+            #[cfg(windows)]
+            thread: Default::default(),
+            #[cfg(target_os = "linux")]
+            worker: Default::default(),
             stopped: AtomicBool::default(),
         })
     }
@@ -297,8 +436,12 @@ impl Hub {
         self.current.lock().unwrap().replace(source.clone());
         if send {
             let peers = self.peers.lock().unwrap().clone();
+            let image = source.offer.items.iter().any(|i| i.kind.is_image());
             for peer in peers.iter().filter_map(Weak::upgrade) {
-                if !source.originates_at(&peer) && peer.announce(&bytes).is_err() {
+                if (!image || peer.images)
+                    && !source.originates_at(&peer)
+                    && peer.announce(&bytes).is_err()
+                {
                     peer.close();
                 }
             }
@@ -307,19 +450,41 @@ impl Hub {
     }
 
     fn serve(&self, peer: &Arc<Peer>, request: Request, buf: &mut [u8]) -> Result<()> {
-        let source = self.current.lock().unwrap().clone().ok_or("剪贴板已更新")?;
+        // 拖放和普通复制分别按清单编号解析，拖放不会改变系统剪贴板。
+        let source = peer
+            .drag
+            .as_ref()
+            .and_then(|p| p.source(request.id))
+            .or_else(|| {
+                self.current
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .filter(|s| s.offer.id == request.id)
+            })
+            .or_else(|| peer.reading(request.id))
+            .ok_or(ReadError::Expired)?;
         if source.originates_at(peer)
             || (!self.controller && !matches!(source.origin, Origin::Local(_)))
         {
             return Err("不能回读此剪贴板".into());
         }
-        source.read(request, buf)
+        source.read(request, buf)?;
+        if source.offer.items[request.item as usize].kind == Kind::File {
+            peer.keep_reading(source);
+        }
+        Ok(())
     }
 }
 
 pub(super) struct Service(Arc<Hub>);
 
 impl Service {
+    #[cfg(test)]
+    pub fn without_system_clipboard(controller: bool) -> Self {
+        Self(Hub::new(controller, 16))
+    }
+
     pub fn new(controller: bool, mb: u16) -> Self {
         let hub = Hub::new(controller, mb);
         let worker = hub.clone();

@@ -1,17 +1,31 @@
-import { SettingRow, ComboRow, NumberRow, Switch, ActionButton, Label, Hint, ClickArea } from "settings-controls.slint";
-import { DeleteButton } from "mouse.slint";
-import { ToolButton } from "controls.slint";
+import { SettingRow, ComboRow, NumberRow, ToggleRow, Switch, ActionButton, Label, Hint, ClickArea } from "settings-controls.slint";
+import { DeleteButton, EditButton, EditorDialog, SettingInput } from "mouse.slint";
+import { ToolButton, ToolSpinBox } from "controls.slint";
 import { Theme } from "theme.slint";
 
 export struct KvmDevice {
     name: string, system: string, ip: string, can-connect: bool, desk: int,
+    audio: bool, speaker: int, microphone: int,
 }
 
 export struct KvmTile {
     x: float, y: float, w: float, h: float, device: KvmDevice, moves-with: [bool],
 }
 
+global AudioIcon {
+    public pure function path(mic: bool) -> string {
+        return mic
+            ? "M9 5 A3 3 0 0 1 15 5 V12 A3 3 0 0 1 9 12 Z M5 11 A7 7 0 0 0 19 11 M12 18 V22 M8 22 H16"
+            : "M3 9 H7 L13 4 V20 L7 15 H3 Z M16 8 Q20 12 16 16 M19 5 Q26 12 19 19";
+    }
+    public pure function color-for(state: int, inactive: color) -> color {
+        return state == 0 ? inactive : state == 1 ? (Theme.scheme == ColorScheme.dark ? #51d69c : #168450)
+            : (Theme.scheme == ColorScheme.dark ? #ffab65 : #bf5512);
+    }
+}
+
 export global Kvm {
+    in property <bool> windows;
     in property <bool> sender;
     in-out property <string> peer;
     in-out property <string> input;
@@ -19,6 +33,9 @@ export global Kvm {
     in property <int> count;
     in property <int> limit;
     in property <[KvmDevice]> devices;
+    in property <KvmDevice> local;
+    in property <string> audio-hint;
+    callback audio(int, int, int);
     in property <[string]> rates;
     in property <int> rate;
     in property <int> clipboard-mb;
@@ -30,6 +47,10 @@ export global Kvm {
     in property <string> status;
     in property <string> code;
     in property <[KvmTile]> tiles;
+    in-out property <int> selected-tile: -1;
+    out property <int> selected-desk: selected-tile >= 0 && selected-tile < tiles.length
+        ? tiles[selected-tile].device.desk : 0;
+    changed count => { selected-tile = -1; }
     callback refresh();
     callback listen();
     pure callback valid-peer(string) -> bool;
@@ -40,6 +61,7 @@ export global Kvm {
     callback paste-peer();
     callback select-role(bool);
     callback set-rate-index(int);
+    callback edit(int);
     callback forget(int);
     callback connect(int, bool);
     callback cancel();
@@ -95,6 +117,7 @@ component MonitorMap inherits Rectangle {
     property <length> offset-y;
     changed tiles => { root.dragging = -1; }
     in property <[KvmTile]> tiles: Kvm.tiles;
+    TouchArea { clicked => { Kvm.selected-tile = -1; } }
     for item[i] in root.tiles: Rectangle {
         x: (root.width - root.unit * 400) / 2 + item.x * root.unit;
         y: (root.height - root.unit * 220) / 2 + item.y * root.unit;
@@ -110,8 +133,10 @@ component MonitorMap inherits Rectangle {
             width: parent.width - 2px;
             height: parent.height - 2px;
             background: item.device.desk > 0 ? Theme.accent.with-alpha(0.19) : Theme.button-hover;
-            border-width: parent.moving ? 2px : 1px;
-            border-color: item.device.desk > 0 ? Theme.accent : Theme.border;
+            property <bool> selected: item.device.desk > 0 && Kvm.selected-tile == i;
+            border-width: selected ? 2px : 1px;
+            border-color: item.device.desk == 0 ? Theme.border
+                : selected ? Theme.accent.brighter(0.15) : Theme.accent;
             border-radius: 6 * Theme.unit;
             clip: true;
             property <bool> compact: self.width < 116 * Theme.unit || self.height < 64 * Theme.unit;
@@ -136,6 +161,7 @@ component MonitorMap inherits Rectangle {
             mouse-cursor: move;
             pointer-event(e) => {
                 if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    Kvm.selected-tile = i;
                     root.offset-x = 0px;
                     root.offset-y = 0px;
                     root.dragging = i;
@@ -148,7 +174,9 @@ component MonitorMap inherits Rectangle {
                         root.dragging = -1;
                     } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
                         root.dragging = -1;
-                        Kvm.place(i, (self.mouse-x - self.pressed-x) / root.unit, (self.mouse-y - self.pressed-y) / root.unit, false);
+                        if self.mouse-x != self.pressed-x || self.mouse-y != self.pressed-y {
+                            Kvm.place(i, (self.mouse-x - self.pressed-x) / root.unit, (self.mouse-y - self.pressed-y) / root.unit, false);
+                        }
                     }
                 }
             }
@@ -159,7 +187,10 @@ component MonitorMap inherits Rectangle {
             height: self.width;
             x: parent.dx + (parent.width - self.width) * (1 + d.x) / 2;
             y: parent.dy + (parent.height - self.height) * (1 + d.y) / 2;
-            clicked => { Kvm.place(i, d.x, d.y, true); }
+            clicked => {
+                Kvm.selected-tile = i;
+                Kvm.place(i, d.x, d.y, true);
+            }
             Path {
                 width: parent.width / 2; height: self.width;
                 viewbox-width: 12; viewbox-height: 12;
@@ -167,6 +198,36 @@ component MonitorMap inherits Rectangle {
                 fill: parent.has-hover ? Theme.accent : Theme.foreground.with-alpha(0.7);
             }
         }
+    }
+}
+
+component AudioStatus inherits Path {
+    in property <int> state;
+    in property <bool> mic;
+    width: 18 * Theme.unit;
+    height: self.width;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: AudioIcon.path(mic);
+    stroke: AudioIcon.color-for(state, Theme.icon-disabled);
+    stroke-width: 2 * Theme.unit;
+    fill: transparent;
+}
+
+component AudioButtons inherits HorizontalLayout {
+    in property <KvmDevice> device;
+    spacing: 6 * Theme.unit;
+    padding-right: 6 * Theme.unit;
+    cross-axis-alignment: center;
+    for lane in 2: ToolButton {
+        property <int> state: lane == 0 ? root.device.speaker : root.device.microphone;
+        commands: AudioIcon.path(lane == 1);
+        icon-color: AudioIcon.color-for(state, Theme.foreground);
+        tip: (root.device.desk == 0 ? "本机" : "") + (lane == 1 ? "麦克风" : "扬声器")
+            + (state == 2 ? " · 入口（发送）" : state == 1 ? " · 出口（接收）" : " · 已关闭")
+            + "\n左键切换入口 / 出口，右键关闭";
+        clicked => { Kvm.audio(lane, root.device.desk, state == 2 ? 1 : 2); }
+        right-clicked => { if state != 0 { Kvm.audio(lane, root.device.desk, 0); } }
     }
 }
 
@@ -181,7 +242,7 @@ export component KvmPanel inherits VerticalLayout {
 
     if Kvm.idle: ComboRow {
         title: "本机角色";
-        hint: "仅限同一局域网，使用增强权限运行";
+        hint: Kvm.windows ? "仅限同一局域网，使用增强权限运行" : "仅限同一局域网，需要 X11 桌面";
         options: ["被控端", "控制端"];
         input-width: 100 * Theme.unit;
         value: Kvm.sender ? 1 : 0;
@@ -197,7 +258,6 @@ export component KvmPanel inherits VerticalLayout {
     }
     if Kvm.sender && Kvm.idle: ComboRow {
         title: "控制频率（Hz）";
-        height: 54 * Theme.unit;
         options: Kvm.rates;
         value: Kvm.rate;
         input-width: 90 * Theme.unit;
@@ -220,7 +280,7 @@ export component KvmPanel inherits VerticalLayout {
             title: "启动客户端";
             height: max(74 * Theme.unit, ip.preferred-height + 24 * Theme.unit);
             hint: Kvm.connected ? "已授权 " + Kvm.peer
-                : Kvm.idle ? "开启后，已配对的控制端可直接操作本机及管理员窗口"
+                : Kvm.idle ? (Kvm.windows ? "开启后，已配对的控制端可直接操作本机及管理员窗口" : "开启后，已配对的控制端可直接操作当前桌面")
                 : Kvm.addresses == "" ? "等待局域网连接" : "下次启动自动开启";
             ip := Label {
                 text: Kvm.idle ? "" : Kvm.addresses;
@@ -233,6 +293,54 @@ export component KvmPanel inherits VerticalLayout {
                 checked: !Kvm.idle;
                 toggled => { if self.checked { Kvm.stop(); } else { Kvm.listen(); } }
             }
+        }
+    }
+    if Kvm.sender && Kvm.needs-code: SettingRow {
+        title: "输入配对密钥";
+        hint: "请输入被控端显示的配对密钥";
+        PairInput {
+            text <=> Kvm.input;
+            accepted => { Kvm.confirm-code(Kvm.input); }
+        }
+    }
+    if Kvm.status != "": Label {
+        text: Kvm.status;
+        wrap: word-wrap;
+        color: Kvm.idle || Kvm.connected ? Theme.danger : Theme.foreground;
+    }
+    if (Kvm.sender ? !Kvm.idle && !Kvm.connected : Kvm.connected): HorizontalLayout {
+        spacing: 8 * Theme.unit;
+        cross-axis-alignment: center;
+        Rectangle { horizontal-stretch: 1; }
+        if Kvm.needs-code: ActionButton {
+            text: "确认配对";
+            primary: true;
+            clicked => { Kvm.confirm-code(Kvm.input); }
+        }
+        ActionButton {
+            text: Kvm.sender ? "取消" : "断开连接";
+            danger: true;
+            clicked => { if Kvm.sender { Kvm.cancel(); } else { Kvm.stop(); } }
+        }
+    }
+    if !Kvm.sender && Kvm.connected: Hint { text: "顶部音频状态 · 灰色未使用，绿色接收，橙色发送"; }
+    if root.controlling: VerticalLayout {
+        spacing: 6 * Theme.unit;
+        Label { text: "排列显示器 · 已连接 \{Kvm.count} / \{Kvm.limit}"; font-weight: 600; }
+        MonitorMap {}
+    }
+    if root.controlling: SettingRow {
+        AudioButtons { device: Kvm.local; }
+        Hint {
+            text: Kvm.audio-hint;
+            color: Theme.accent;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        ActionButton {
+            text: "全部断开";
+            danger: true;
+            clicked => { Kvm.stop(); }
         }
     }
     if root.can-enter-ip: SettingRow {
@@ -262,66 +370,82 @@ export component KvmPanel inherits VerticalLayout {
             }
         }
     }
-    if Kvm.sender && Kvm.needs-code: SettingRow {
-        title: "输入配对密钥";
-        hint: "请输入被控端显示的配对密钥";
-        PairInput {
-            text <=> Kvm.input;
-            accepted => { Kvm.confirm-code(Kvm.input); }
-        }
-    }
-    if Kvm.status != "": Label {
-        text: Kvm.status;
-        wrap: word-wrap;
-        color: Kvm.idle || Kvm.connected ? Theme.danger : Theme.foreground;
-    }
-    if !Kvm.idle && (Kvm.sender || Kvm.connected): HorizontalLayout {
-        spacing: 8 * Theme.unit;
-        cross-axis-alignment: center;
-        if root.controlling: Hint { text: "按 Shift+Ctrl+Alt+Q 全部断开"; }
-        Rectangle { horizontal-stretch: 1; }
-        if Kvm.needs-code: ActionButton {
-            text: "确认配对";
-            primary: true;
-            clicked => { Kvm.confirm-code(Kvm.input); }
-        }
-        ActionButton {
-            text: !Kvm.connected ? "取消" : Kvm.sender ? "全部断开" : "断开连接";
-            danger: true;
-            clicked => { if Kvm.connected { Kvm.stop(); } else { Kvm.cancel(); } }
-        }
-    }
-    if !Kvm.sender && Kvm.connected: Hint { text: "按 Shift+Ctrl+Alt+Q 断开连接"; }
-    if root.controlling: VerticalLayout {
-        spacing: 6 * Theme.unit;
-        Label { text: "排列显示器 · 已连接 \{Kvm.count}/\{Kvm.limit} 台被控端"; font-weight: 600; }
-        MonitorMap {}
-    }
     if Kvm.devices.length > 0: VerticalLayout {
         spacing: 8 * Theme.unit;
+        padding-top: 8 * Theme.unit;
         Label { text: "已配对设备"; font-weight: 600; }
         for device[i] in Kvm.devices: SettingRow {
-            height: 50 * Theme.unit;
-            title: Kvm.sender && device.desk > 0 ? "\{device.desk}  ·  \{device.name}" : device.name;
-            Hint {
-                text: Kvm.sender && device.desk > 0 ? device.ip : device.system;
+            property <bool> online: Kvm.sender && device.desk > 0;
+            property <bool> has-audio: online && device.audio;
+            height: (online ? 56 : 50) * Theme.unit;
+            property <bool> selected: online && device.desk == Kvm.selected-desk;
+            background: selected ? Theme.accent.with-alpha(0.13) : Theme.surface;
+            border-color: selected ? Theme.accent : Theme.divider;
+            title: online ? "\{device.desk}  ·  \{device.name}" : device.name;
+            hint: online ? device.ip : "";
+            if has-audio: AudioButtons { device: device; }
+            if !has-audio: Hint {
+                text: online ? "音频不可用" : device.system;
                 width: min(self.preferred-width, 138 * Theme.unit) + 12 * Theme.unit;
                 horizontal-alignment: right;
                 overflow: elide;
             }
-            Rectangle { width: 12 * Theme.unit; }
+            if !has-audio: Rectangle { width: 12 * Theme.unit; }
+            if Kvm.sender: EditButton { clicked => { Kvm.edit(i); } }
+            if Kvm.sender: Rectangle { width: 6 * Theme.unit; }
             if Kvm.sender: ToolButton {
-                property <bool> active: device.desk > 0;
-                enabled: self.active || (root.can-connect && device.can-connect);
-                tip: self.active ? "断开连接" : !device.can-connect ? "请先手动连接一次以记录地址" : "连接";
-                icon-color: self.active ? Theme.danger : Theme.accent;
-                commands: self.active ? "M12 2 V12 M6 5.5 A9 9 0 1 0 18 5.5"
+                enabled: online || (root.can-connect && device.can-connect);
+                tip: online ? "断开连接" : !device.can-connect ? "请先手动连接一次以记录地址" : "连接";
+                icon-color: online ? Theme.danger : Theme.accent;
+                commands: online ? "M12 2 V12 M6 5.5 A9 9 0 1 0 18 5.5"
                     : root.connect-icon;
-                clicked => { Kvm.connect(i, self.active); }
+                clicked => { Kvm.connect(i, online); }
             }
             if Kvm.sender: Rectangle { width: 6 * Theme.unit; }
             DeleteButton { clicked => { Kvm.forget(i); } }
         }
+    }
+}
+
+export component KvmDeviceDialog inherits EditorDialog {
+    callback save <=> root.submit;
+    in property <string> device-name;
+    in-out property <string> display-name;
+    in-out property <int> speed: 10;
+    in-out property <bool> prevent-sleep: true;
+    title: "设置被控端 · " + root.device-name;
+    width: 420 * Theme.unit;
+    height: 334 * Theme.unit;
+
+    SettingRow {
+        title: "设备名称";
+        hint: "留空恢复原名";
+        SettingInput {
+            width: 214 * Theme.unit;
+            text <=> root.display-name;
+            placeholder-text: root.device-name;
+        }
+    }
+
+    SettingRow {
+        title: "鼠标速度倍率";
+        hint: "主控端的 0.1–5 倍，默认 1 倍";
+        ToolSpinBox {
+            tenths: true;
+            minimum: 1;
+            maximum: 50;
+            value: root.speed;
+            commit-on-finish: true;
+            committed(n) => { root.speed = n; }
+            input-width: 84 * Theme.unit;
+        }
+    }
+
+    ToggleRow {
+        title: "阻止设备休眠";
+        hint: "连接期间保持被控端唤醒，允许熄屏";
+        checked: root.prevent-sleep;
+        toggled(value) => { root.prevent-sleep = value == 1; }
     }
 }
 
@@ -339,12 +463,19 @@ export component KvmBar inherits Window {
     title: "桌雀 · 键鼠共享";
     no-frame: true;
     always-on-top: true;
-    background: Theme.toolbar-background;
+    background: transparent;
     out property <length> bar-width: 244 * Theme.unit;
     out property <length> strip-height: 4 * Theme.unit;
     width: bar-width;
-    height: strip.height + root.reveal;
+    // X11 固定绘图区域，避免合成器在收起时拉伸最后一帧。
+    in property <bool> fixed-height;
+    height: strip.height + (root.fixed-height || root.expanded || root.reveal > 0px ? panel.height : 0px);
+    out property <int> input-height: ceil((root.expanded ? root.height : strip.height) / 1phx);
+    callback input-changed(int);
+    changed input-height => { root.input-changed(root.input-height); }
     in property <string> ip;
+    in property <int> speaker;
+    in property <int> microphone;
     in property <bool> sender;
     in property <int> receiver-count;
     in property <int> grade;
@@ -356,10 +487,11 @@ export component KvmBar inherits Window {
     panel := Rectangle {
         y: strip.y - self.height;
         height: 30 * Theme.unit;
+        background: Theme.toolbar-background;
         HorizontalLayout {
             padding-left: 8 * Theme.unit;
             padding-right: 2 * Theme.unit;
-            spacing: 7 * Theme.unit;
+            spacing: (root.sender ? 7 : 11) * Theme.unit;
             alignment: center;
             cross-axis-alignment: center;
             if !root.sender: Rectangle {
@@ -373,7 +505,15 @@ export component KvmBar inherits Window {
                 font-weight: 600;
                 text: root.sender ? "被控端 \{root.receiver-count} 台" : root.ip;
             }
-            Hint { text: "Shift+Ctrl+Alt+Q"; }
+            if root.sender: Hint { text: "Shift+Ctrl+Alt+Q"; }
+            if !root.sender: HorizontalLayout {
+                padding-left: 4 * Theme.unit;
+                padding-right: 4 * Theme.unit;
+                spacing: 12 * Theme.unit;
+                cross-axis-alignment: center;
+                AudioStatus { state: root.speaker; }
+                AudioStatus { state: root.microphone; mic: true; }
+            }
             ToolButton {
                 width: 23 * Theme.unit;
                 icon-size: 16 * Theme.unit;
@@ -385,9 +525,10 @@ export component KvmBar inherits Window {
         }
     }
     strip := Rectangle {
-        y: root.height - self.height;
+        y: root.reveal;
         height: root.strip-height;
         background: root.colors[root.sender ? 0 : root.grade];
+        if root.speaker == 2 || root.microphone == 2: Rectangle { width: parent.width / 4; background: Theme.danger; }
         if root.controlling: Rectangle {
             width: parent.width / 3;
             x: self.width;

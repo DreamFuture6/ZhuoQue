@@ -1,7 +1,6 @@
 //! 坐标均以本机或对端的虚拟桌面左上角为原点。布局坐标只决定跨屏交界处。
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*};
 
 pub type Tile = (f32, f32, f32, f32, usize, u128);
 pub type Point = (i32, i32);
@@ -16,29 +15,15 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn local() -> Result<Self> {
-        unsafe extern "system" fn add(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> i32 {
-            unsafe {
-                (*(data as *mut Vec<RECT>)).push(*rect);
-            }
-            1
-        }
-        let mut monitors = Vec::<RECT>::new();
-        unsafe {
-            EnumDisplayMonitors(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                Some(add),
-                (&raw mut monitors) as LPARAM,
-            );
-        }
-        let (x, y, w, h) = super::input::desktop();
+        let monitors = crate::platform::display::monitors();
+        let (x, y, w, h) = crate::platform::display::desktop();
         let mut screens = Vec::new();
-        for m in monitors {
+        for (left, top, width, height) in monitors {
             screens.push((
-                (m.left - x).try_into()?,
-                (m.top - y).try_into()?,
-                (m.right - m.left).try_into()?,
-                (m.bottom - m.top).try_into()?,
+                (left - x).try_into()?,
+                (top - y).try_into()?,
+                width.try_into()?,
+                height.try_into()?,
             ));
         }
         screens.sort_unstable();
@@ -112,6 +97,7 @@ impl Panel {
 #[derive(Default)]
 pub struct Layout {
     panels: Vec<Panel>,
+    paths: Vec<u128>,
     scale: f32,
 }
 
@@ -123,18 +109,21 @@ impl Layout {
             return Self::default();
         }
         // 本机屏幕始终沿用 Windows 虚拟桌面坐标，旧布局只恢复被控屏。
-        let mut panels: Vec<_> = local
-            .iter()
-            .map(|&native| Panel {
-                native,
-                desk: 0,
-                x: native.0.into(),
-                y: native.1.into(),
-            })
-            .collect();
+        let native_panel = |desk, &native: &Rect| Panel {
+            native,
+            desk,
+            x: native.0.into(),
+            y: native.1.into(),
+        };
+        let mut map = Self {
+            panels: local.iter().map(|r| native_panel(0, r)).collect(),
+            scale: 1.,
+            ..Self::default()
+        };
         for (i, &(remote, saved)) in peers.iter().enumerate() {
             let desk = i + 1;
             let remote = &remote.screens;
+            let panels = &mut map.panels;
             let valid = saved.len() == local.len() + remote.len()
                 && saved
                     .iter()
@@ -145,13 +134,10 @@ impl Layout {
                     });
             let start = panels.len();
             if valid {
-                let dx = panels[0].x - saved[0].x;
-                let dy = panels[0].y - saved[0].y;
+                let shift = (panels[0].x - saved[0].x, panels[0].y - saved[0].y);
                 panels.extend(saved[local.len()..].iter().map(|p| Panel {
                     desk,
-                    x: p.x + dx,
-                    y: p.y + dy,
-                    ..*p
+                    ..p.shifted(shift)
                 }));
                 if panels[start..].iter().all(|p| {
                     panels[..start]
@@ -162,18 +148,9 @@ impl Layout {
                 }
                 panels.truncate(start);
             }
-            let edge = panels.iter().max_by_key(|p| p.x + p.w()).unwrap();
-            let first = remote.iter().min_by_key(|r| r.0).unwrap();
-            let dx = edge.x + edge.w() - i32::from(first.0);
-            let dy = edge.y - i32::from(first.1);
-            panels.extend(remote.iter().map(|&native| Panel {
-                native,
-                desk,
-                x: i32::from(native.0) + dx,
-                y: i32::from(native.1) + dy,
-            }));
+            panels.extend(remote.iter().map(|r| native_panel(desk, r)));
+            map.dock_right((1 << start) - 1);
         }
-        let mut map = Self { panels, scale: 1. };
         map.reconnect();
         map
     }
@@ -195,9 +172,8 @@ impl Layout {
         }
         if self.panels.iter().all(|p| p.desk == 0) {
             self.panels.clear();
-        } else {
-            self.reconnect();
         }
+        self.reconnect();
     }
 
     pub fn tiles(&mut self) -> Vec<Tile> {
@@ -214,8 +190,8 @@ impl Layout {
         self.scale = scale;
         self.panels
             .iter()
-            .zip(self.paths())
-            .map(|(p, path)| {
+            .zip(&self.paths)
+            .map(|(p, &path)| {
                 (
                     200. + (p.x - (max.0 + min.0) / 2) as f32 * scale,
                     110. + (p.y - (max.1 + min.1) / 2) as f32 * scale,
@@ -228,35 +204,24 @@ impl Layout {
             .collect()
     }
 
-    // 本机各屏都是根。按共享边逐层展开，多条等长路径按屏幕序号确定父节点。
-    // 本机没有可拖动的祖先，被控屏的位集合包含自身和所有上游被控屏。
-    fn paths(&self) -> Vec<u128> {
-        let mut paths = vec![0; self.panels.len()];
-        self.walk(|parent, child| {
-            paths[child] = paths[parent] | (1 << child);
-        });
-        paths
-    }
-
     // 整个分支平移，任意一块随动屏都可以吸附到固定屏的边。
     pub fn place(&mut self, i: usize, dx: f32, dy: f32, fine: bool) -> bool {
         if self.panels.get(i).is_none_or(|p| p.desk == 0) {
             return false;
         }
-        let paths = self.paths();
-        let moves = |j: usize| paths[j] & (1 << i) != 0;
-        let panels = self.panels.iter().copied().enumerate();
-        let moving = panels.clone().filter(|(j, _)| moves(*j)).map(|(_, p)| p);
-        let fixed = panels.filter(|(j, _)| !moves(*j)).map(|(_, p)| p);
         let step = if fine { 1. } else { self.scale };
         let delta = ((dx / step).round() as i32, (dy / step).round() as i32);
         if delta == (0, 0) {
             return false;
         }
+        let (moving, fixed): (Vec<_>, Vec<_>) =
+            (0..self.panels.len()).partition(|&j| self.paths[j] & (1 << i) != 0);
         let mut best = None;
-        for p in moving.clone() {
+        for &j in &moving {
+            let p = self.panels[j];
             let target = p.shifted(delta);
-            for b in fixed.clone() {
+            for &k in &fixed {
+                let b = self.panels[k];
                 let ax = target.x.clamp(b.x - p.w() + 1, b.x + b.w() - 1);
                 let ay = target.y.clamp(b.y - p.h() + 1, b.y + b.h() - 1);
                 for (x, y) in [
@@ -270,9 +235,11 @@ impl Layout {
                         continue;
                     }
                     let shift = (x - p.x, y - p.y);
-                    if moving.clone().all(|a| {
-                        let a = a.shifted(shift);
-                        fixed.clone().all(|r| !matches!(a.overlap(r), (1.., 1..)))
+                    if moving.iter().all(|&m| {
+                        let a = self.panels[m].shifted(shift);
+                        fixed
+                            .iter()
+                            .all(|&f| !matches!(a.overlap(self.panels[f]), (1.., 1..)))
                     }) {
                         best = Some((cost, shift));
                     }
@@ -283,27 +250,19 @@ impl Layout {
         if shift == (0, 0) {
             return false;
         }
-        let translate = |panels: &mut [Panel], offset| {
-            for (j, p) in panels.iter_mut().enumerate() {
-                if moves(j) {
-                    *p = p.shifted(offset);
-                }
-            }
-        };
-        translate(&mut self.panels, shift);
-        if self.reachable().count_ones() as usize == self.panels.len() {
-            return true;
+        // 整棵子树平移，内部仍连通，吸附边保证它与固定部分相连。
+        for j in moving {
+            self.panels[j] = self.panels[j].shifted(shift);
         }
-        translate(&mut self.panels, (-shift.0, -shift.1));
-        false
+        self.rebuild_paths();
+        true
     }
 
-    fn reachable(&self) -> u128 {
-        self.walk(|_, _| {})
-    }
-
-    // 最多五台电脑，每台最多 16 块屏。
-    fn walk(&self, mut visit: impl FnMut(usize, usize)) -> u128 {
+    // 本机各屏都是根。按共享边逐层展开，等长路径按屏幕序号确定父节点。
+    // 最多 5 × 16 块屏。预览与拖动共用同一份祖先集合，布局改变时才更新。
+    fn rebuild_paths(&mut self) -> u128 {
+        self.paths.clear();
+        self.paths.resize(self.panels.len(), 0);
         let local = self.panels.partition_point(|p| p.desk == 0);
         let mut seen = (1u128 << local) - 1;
         let mut level = seen;
@@ -315,7 +274,7 @@ impl Layout {
                 for (k, &b) in self.panels.iter().enumerate() {
                     let bit = 1 << k;
                     if seen & bit == 0 && matches!(self.panels[j].overlap(b), (0, 1..) | (1.., 0)) {
-                        visit(j, k);
+                        self.paths[k] = self.paths[j] | bit;
                         seen |= bit;
                         next |= bit;
                     }
@@ -326,28 +285,32 @@ impl Layout {
         seen
     }
 
-    // 中间设备掉线或只恢复了部分配对布局时，把不可达的屏幕整体接到右侧。
+    // 中间设备掉线或只恢复了部分配对布局时，按新增屏幕的规则补位。
     fn reconnect(&mut self) {
         loop {
-            let seen = self.reachable();
-            let panels = self.panels.iter().enumerate();
-            let Some((_, first)) = panels
-                .clone()
-                .filter(|(i, _)| seen & (1 << i) == 0)
-                .min_by_key(|(_, p)| p.x)
-            else {
+            let seen = self.rebuild_paths();
+            if seen.count_ones() as usize == self.panels.len() {
                 break;
-            };
-            let (_, edge) = panels
-                .filter(|(i, _)| seen & (1 << i) != 0)
-                .max_by_key(|(_, p)| p.x + p.w())
-                .unwrap();
-            let (dx, dy) = (edge.x + edge.w() - first.x, edge.y - first.y);
-            for (i, p) in self.panels.iter_mut().enumerate() {
-                if seen & (1 << i) == 0 {
-                    p.x += dx;
-                    p.y += dy;
-                }
+            }
+            self.dock_right(seen);
+        }
+    }
+
+    fn dock_right(&mut self, fixed: u128) {
+        let panels = self.panels.iter().enumerate();
+        let (_, first) = panels
+            .clone()
+            .filter(|(i, _)| fixed & (1 << i) == 0)
+            .min_by_key(|(_, p)| p.x)
+            .unwrap();
+        let (_, edge) = panels
+            .filter(|(i, _)| fixed & (1 << i) != 0)
+            .max_by_key(|(_, p)| p.x + p.w())
+            .unwrap();
+        let shift = (edge.x + edge.w() - first.x, edge.y - first.y);
+        for (i, p) in self.panels.iter_mut().enumerate() {
+            if fixed & (1 << i) == 0 {
+                *p = p.shifted(shift);
             }
         }
     }

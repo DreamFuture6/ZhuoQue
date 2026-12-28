@@ -2,14 +2,25 @@ use crate::Result;
 use slint::winit_030::WinitWindowAccessor;
 use xcap::{Monitor, image::RgbaImage};
 
-// 对已显示的原生窗口设置真正的鼠标穿透
-pub(crate) fn configure_window(window: &slint::Window, through: bool) -> Result<()> {
+// 录屏和长截图的遮罩、工具栏、菜单都必须与选区使用相同的屏幕坐标。
+pub(crate) fn show_window(ui: &impl slint::ComponentHandle, through: bool) -> Result<()> {
+    let window = ui.window();
+    #[cfg(target_os = "linux")]
+    window.with_winit_window(|w| {
+        if through {
+            // 避免窗口管理器把整屏遮罩缩到工作区，导致选框偏移一个系统面板的高度。
+            super::set_window_type(w, "_NET_WM_WINDOW_TYPE_DOCK");
+        } else {
+            super::display::prepare_position(w, None);
+        }
+    });
+    super::show_tool(ui)?;
     window
         .with_winit_window(|w| -> Result<()> {
             w.set_cursor_hittest(!through)?;
 
             #[cfg(target_os = "windows")]
-            crate::utils::prepare_tool_window(w);
+            crate::platform::prepare_tool_window(w);
 
             #[cfg(target_os = "macos")]
             {
@@ -32,7 +43,7 @@ pub(crate) fn configure_window(window: &slint::Window, through: bool) -> Result<
 // 显示器只在采集线程内获取和使用。
 pub(crate) struct Source {
     #[cfg(windows)]
-    hdr: Option<crate::record_native::hdr::HdrCapture>,
+    hdr: Option<crate::platform::record::hdr::HdrCapture>,
     monitor: Monitor,
     screen: (u32, u32),
     crop: [u32; 4],
@@ -47,7 +58,7 @@ impl Source {
 
         Ok(Self {
             #[cfg(windows)]
-            hdr: crate::record_native::hdr::HdrCapture::open(
+            hdr: crate::platform::record::hdr::HdrCapture::open(
                 (monitor.x()?, monitor.y()?),
                 screen,
                 crop,

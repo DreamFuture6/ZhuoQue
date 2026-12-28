@@ -4,21 +4,27 @@ use super::{
     identity::{Code, Computer, Key, LOCAL, RATES},
     input,
     layout::{self, Desktop},
+    native,
 };
 use crate::{Result, settings::data::Data};
 use socket2::{Domain, Socket, Type};
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream},
-    ptr::null_mut,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+#[path = "../../platform/linux/lan.rs"]
+mod lan;
+#[cfg(target_os = "linux")]
+use lan::{interfaces, route};
+#[cfg(windows)]
 use windows_sys::Win32::{
     NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
     Networking::WinSock::{AF_INET, IpDadStatePreferred},
@@ -26,7 +32,19 @@ use windows_sys::Win32::{
 
 const PORT: u16 = 39421;
 const HEARTBEAT: Duration = Duration::from_millis(200);
-const TIMEOUT: Duration = Duration::from_millis(800);
+// 心跳频率与断线判定分开，容忍短暂的网络抖动和窗口调度延迟。
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+// 独占全屏会临时切换显示模式。进出全屏时，窗口和分辨率也可能不在同一帧恢复。
+fn layout_changed(
+    pending: &mut bool,
+    local: &Desktop,
+    paused: bool,
+    read: impl FnOnce() -> Result<Desktop>,
+) -> bool {
+    let changed = !paused && read().as_ref().ok() != Some(local);
+    std::mem::replace(pending, changed) && changed
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Target {
@@ -53,8 +71,9 @@ impl Lan {
     }
 }
 
+#[cfg(windows)]
 fn interfaces() -> Vec<Lan> {
-    let mut table = null_mut();
+    let mut table = std::ptr::null_mut();
     let mut lans = vec![];
     unsafe {
         if GetUnicastIpAddressTable(AF_INET, &mut table) != 0 {
@@ -91,10 +110,11 @@ fn interfaces() -> Vec<Lan> {
     lans
 }
 
+#[cfg(windows)]
 fn route(peer: Ipv4Addr) -> Result<Lan> {
     let lans = interfaces();
     if lans.iter().any(|l| l.ip == peer) || !lans.iter().any(|l| l.allows(peer)) {
-        return Err("请输入同一局域网内另一台电脑的私有 IPv4 地址".into());
+        return Err("请输入同网段其他设备的私有 IPv4".into());
     }
     let mut best = MIB_IPFORWARDROW::default();
     unsafe {
@@ -107,7 +127,7 @@ fn route(peer: Ipv4Addr) -> Result<Lan> {
             return Ok(lan);
         }
     }
-    Err("只允许同一以太网或 Wi-Fi 直连网段，不能经过网关或隧道".into())
+    Err("仅限同网段直连，不支持网关或隧道".into())
 }
 
 fn connect(
@@ -118,6 +138,10 @@ fn connect(
     let bind = |ip, port| -> Result<Socket> {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
         socket.set_ttl_v4(1)?;
+        #[cfg(target_os = "linux")]
+        if port == PORT {
+            socket.set_reuse_address(true)?;
+        }
         socket.bind(&SocketAddrV4::new(ip, port).into())?;
         Ok(socket)
     };
@@ -179,14 +203,23 @@ struct Channel {
     tcp: TcpStream,
     noise: snow::TransportState,
     screen_lock: bool,
+    prevent_sleep: bool,
     clipboard: bool,
+    images: bool,
+    audio: bool,
+    drag: bool,
 }
 
 // 套接字超时只约束一次 read。分段到达的消息也须在同一限时内收齐。
 fn read_frame(tcp: &mut TcpStream, mut buf: &mut [u8], timeout: Duration) -> Result<()> {
     let start = Instant::now();
     while !buf.is_empty() {
-        let n = tcp.read(buf)?;
+        let n = match tcp.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && start.elapsed() < timeout => {
+                continue;
+            }
+            result => result?,
+        };
         if n == 0 {
             return Err("对方已断开连接".into());
         }
@@ -241,7 +274,11 @@ impl Channel {
                 tcp,
                 noise,
                 screen_lock: false,
+                prevent_sleep: false,
                 clipboard: false,
+                images: false,
+                audio: false,
+                drag: false,
             },
             key,
             binding,
@@ -350,21 +387,41 @@ impl Channel {
             #[serde(default)]
             screen_lock: bool,
             #[serde(default)]
+            prevent_sleep: bool,
+            #[serde(default)]
             clipboard: bool,
             #[serde(default)]
+            images: bool,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            audio: bool,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            drag: bool,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             pair_only: bool,
         }
         local.validate()?;
-        self.send_block::<512>(&Info {
+        let mut info = Info {
             computer: local,
             screen_lock: true,
+            prevent_sleep: true,
             clipboard: true,
+            images: true,
+            audio: !pair_only,
+            drag: !pair_only,
             pair_only,
-        })?;
+        };
+        if serde_json::to_vec(&info)?.len() > 496 {
+            info.drag = false;
+        }
+        self.send_block::<512>(&info)?;
         let remote: Info<Computer> = self.read_block::<512, _>(Duration::from_secs(3))?;
         remote.computer.validate()?;
         self.screen_lock = remote.screen_lock;
+        self.prevent_sleep = remote.prevent_sleep;
         self.clipboard = remote.clipboard;
+        self.images = remote.images;
+        self.audio = remote.audio;
+        self.drag = info.drag && remote.drag;
         // 仅添加需等被控端保存授权，旧版本发来的屏幕信息不能视为确认。
         if pair_only && self.read()? != Packet::Paired {
             return Err("被控端不支持仅添加，请更新后重试".into());
@@ -427,7 +484,13 @@ impl Channel {
             .psk(0, &secret)?;
         let (noise, _) = Self::handshake(&mut tcp, sender, builder, &[48, 48])?;
         tcp.set_read_timeout(None)?;
-        Ok(clipboard::Peer::new(tcp, noise))
+        Ok(clipboard::Peer::new(
+            tcp,
+            noise,
+            self.images,
+            self.audio,
+            self.drag,
+        ))
     }
 
     fn send_block<const N: usize>(&mut self, value: &impl serde::Serialize) -> Result<()> {
@@ -492,7 +555,7 @@ impl Channel {
                 }
                 live.grade
                     .store(latency.sample(sent.elapsed(), current), Ordering::Relaxed);
-                ping = now + HEARTBEAT;
+                ping = Instant::now() + HEARTBEAT;
             }
             // 位置是绝对坐标，只保留最新位置。按钮和按键之前必须先送达指针。
             let until = if motion.is_some() {
@@ -502,7 +565,10 @@ impl Channel {
             };
             let event = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(Packet::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Ok(Packet::PreventSleep(_)) if !self.prevent_sleep => None,
                 Ok(p @ Packet::Move(..)) => {
+                    #[cfg(target_os = "linux")]
+                    let p = live.moves.lock().unwrap().queued.pop_front().unwrap_or(p);
                     motion = Some(p);
                     None
                 }
@@ -528,30 +594,55 @@ impl Channel {
         }
     }
 
-    fn receive(
+    fn receive<T>(
         &mut self,
         rx: &Receiver<Packet>,
         live: &Live,
-        mut check: impl FnMut() -> Result<()>,
+        prevent_sleep: impl Fn() -> Result<T>,
+        mut check: impl FnMut() -> Result<bool>,
     ) -> Result<()> {
         let mut held = input::Held::default();
+        // 仅控制连接持有请求。关闭选项、断开和错误返回都会在同一线程释放。
+        let mut awake = None;
         let mut last = Instant::now();
         loop {
             let p = self.read()?;
             if !matches!(rx.try_recv(), Err(TryRecvError::Empty)) {
                 return Ok(());
             }
-            if last.elapsed() > TIMEOUT || !input::desktop_active() {
-                return Err("输入超时或桌面已锁定".into());
+            if last.elapsed() > TIMEOUT {
+                return Err("输入超时".into());
             }
-            held.apply(p)?;
+            if let Packet::PreventSleep(enabled) = p
+                && self.prevent_sleep
+            {
+                if !enabled {
+                    awake = None;
+                } else if awake.is_none() {
+                    match prevent_sleep() {
+                        Ok(guard) => awake = Some(guard),
+                        Err(e) => crate::utils::notify("无法阻止设备休眠", &e.to_string()),
+                    }
+                }
+                continue;
+            }
+            if input::desktop_active() {
+                held.apply(p)?;
+            } else {
+                held.pause(p)?;
+            }
             if matches!(p, Packet::Enter | Packet::Leave) {
                 live.away.store(p == Packet::Leave, Ordering::Relaxed);
             }
+            match p {
+                Packet::Button(0, down) => live.left.store(down, Ordering::Relaxed),
+                Packet::Leave => live.left.store(false, Ordering::Relaxed),
+                _ => {}
+            }
             if let Packet::Ping(q @ 0..=6) = p {
-                check()?;
+                let fullscreen = check()?;
                 live.grade.store(q, Ordering::Relaxed);
-                self.send(held.heartbeat(q, self.screen_lock))?;
+                self.send(held.heartbeat(q, self.screen_lock, fullscreen))?;
                 last = Instant::now();
             }
         }
@@ -598,15 +689,28 @@ fn prompt<T>(
     Err("配对超时或已取消".into())
 }
 
+// Linux 的所有输入都从界面线程入队。每段连续移动只占一个队列位置，
+// 按键、滚轮和穿屏等事件封住前一段，防止后续坐标越过它们。
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Moves {
+    queued: std::collections::VecDeque<Packet>,
+    consecutive: bool,
+}
+
 // 复用现有心跳，控制端测量往返延迟，下一次心跳将档位带给被控端。
 #[derive(Default)]
 pub(super) struct Live {
     socket: std::sync::OnceLock<TcpStream>,
     pub clipboard: std::sync::OnceLock<Arc<clipboard::Peer>>,
+    #[cfg(target_os = "linux")]
+    moves: std::sync::Mutex<Moves>,
     responsive: AtomicBool,
     away: AtomicBool,
     locked: AtomicBool,
     pub pending: AtomicUsize,
+    pub left: AtomicBool,
+    pub escape: AtomicBool,
     grade: AtomicU8,
 }
 
@@ -656,12 +760,44 @@ fn interval(hz: u16) -> Duration {
     Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(hz)))
 }
 
+// 在主控端缩放相对位移，两个方向各自累计不足一像素的余量。
+pub(super) struct MouseSpeed {
+    tenths: u8,
+    rest: layout::Point,
+}
+
+impl MouseSpeed {
+    pub fn new(tenths: u8) -> Self {
+        Self {
+            tenths: tenths.clamp(1, 50),
+            rest: (0, 0),
+        }
+    }
+
+    pub fn apply(&mut self, (dx, dy): layout::Point) -> layout::Point {
+        if self.tenths == super::identity::default_speed() {
+            return (dx, dy);
+        }
+        let scale = |delta: i32, rest: &mut i32| {
+            let n = delta
+                .saturating_mul(self.tenths.into())
+                .saturating_add(*rest);
+            *rest = n % 10;
+            n / 10
+        };
+        (scale(dx, &mut self.rest.0), scale(dy, &mut self.rest.1))
+    }
+}
+
 pub(super) struct Link {
     pub tx: SyncSender<Packet>,
     notices: Receiver<Notice>,
     pub live: Arc<Live>,
     pub ip: Option<Ipv4Addr>,
     pub remote: Option<(Key, Desktop)>,
+    pub speed: MouseSpeed,
+    // 首次连接等界面就绪再发，之后的保存直接入队。
+    initial_prevent_sleep: Option<bool>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -669,10 +805,45 @@ impl Link {
     pub fn key(&self) -> Option<Key> {
         self.remote.as_ref().map(|r| r.0)
     }
+    pub fn configure(&mut self, speed: u8, prevent_sleep: bool) -> Result<()> {
+        self.speed = MouseSpeed::new(speed);
+        if let Some(initial) = &mut self.initial_prevent_sleep {
+            *initial = prevent_sleep;
+            return Ok(());
+        }
+        self.send(Packet::PreventSleep(prevent_sleep))
+    }
+    pub fn ready(&mut self) -> Result<()> {
+        self.send(Packet::Start)?;
+        if let Some(enabled) = self.initial_prevent_sleep.take() {
+            self.send(Packet::PreventSleep(enabled))?;
+        }
+        Ok(())
+    }
+
     pub fn send(&self, packet: Packet) -> Result<()> {
-        self.tx
-            .try_send(packet)
-            .map_err(|_| "连接中断或输入队列已满".into())
+        #[cfg(target_os = "linux")]
+        let mut moves = self.live.moves.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        if matches!(packet, Packet::Move(..))
+            && moves.consecutive
+            && let Some(last) = moves.queued.back_mut()
+        {
+            *last = packet;
+            return Ok(());
+        }
+        self.tx.try_send(packet).map_err(|e| match e {
+            TrySendError::Full(_) => "输入队列已满",
+            TrySendError::Disconnected(_) => "连接已中断",
+        })?;
+        #[cfg(target_os = "linux")]
+        {
+            moves.consecutive = matches!(packet, Packet::Move(..));
+            if moves.consecutive {
+                moves.queued.push_back(packet);
+            }
+        }
+        Ok(())
     }
     pub fn position(&self, pos: layout::Point) -> Packet {
         let (w, h) = self.remote.as_ref().unwrap().1.size;
@@ -775,23 +946,33 @@ impl Link {
                 channel.tcp.set_read_timeout(Some(TIMEOUT))?;
                 // 两端都必须能随时从界面断开。路由复查放在工作线程，避开鼠标移动路径。
                 let mut checked = Instant::now();
-                let check = || -> Result<()> {
-                    if checked.elapsed() >= TIMEOUT {
-                        if !shared.responsive.swap(false, Ordering::Relaxed) || route(peer)? != lan
-                        {
-                            return Err("界面无响应或网络已变化，请重新配对".into());
+                let mut responsive = checked;
+                let mut pending_layout = false;
+                let mut check = || -> Result<bool> {
+                    let due = checked.elapsed() >= Duration::from_secs(1);
+                    // 被控端的心跳还要告知主控端是否允许穿屏。
+                    let fullscreen = (!sender || due) && native::fullscreen_active();
+                    if due {
+                        if shared.responsive.swap(false, Ordering::Relaxed) {
+                            responsive = Instant::now();
+                        } else if responsive.elapsed() >= TIMEOUT {
+                            return Err("界面无响应，请重新连接".into());
                         }
-                        if Desktop::local()? != local {
+                        if route(peer)? != lan {
+                            return Err("网络已变化，请重新连接".into());
+                        }
+                        let paused = fullscreen || cfg!(windows) && !input::desktop_active();
+                        if layout_changed(&mut pending_layout, &local, paused, Desktop::local) {
                             return Err("显示器布局已变化，请重新连接".into());
                         }
                         checked = Instant::now();
                     }
-                    Ok(())
+                    Ok(fullscreen)
                 };
                 if sender {
-                    channel.forward(&rx, &shared, &post, interval, check)
+                    channel.forward(&rx, &shared, &post, interval, || check().map(drop))
                 } else {
-                    channel.receive(&rx, &shared, check)
+                    channel.receive(&rx, &shared, crate::platform::prevent_sleep, check)
                 }
             };
             if let Err(e) = run() {
@@ -805,6 +986,8 @@ impl Link {
             live,
             ip: target.map(|t| t.ip),
             remote: None,
+            speed: MouseSpeed::new(super::identity::default_speed()),
+            initial_prevent_sleep: sender.then_some(true),
             worker: Some(worker),
         })
     }

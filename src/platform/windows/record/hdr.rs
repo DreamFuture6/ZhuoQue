@@ -1,56 +1,5 @@
 use super::*;
-use windows_sys::Win32::Devices::Display::*;
 use xcap::image::RgbaImage;
-
-// 将当前桌面坐标映射到显示目标。SDR 屏幕仍走原来的 GDI 路径。
-fn white_level(origin: (i32, i32)) -> Option<f32> {
-    unsafe {
-        let (mut count, mut modes) = (0, 0);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut count, &mut modes) != 0 {
-            return None;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); count as usize];
-        let mut info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut count,
-            paths.as_mut_ptr(),
-            &mut modes,
-            info.as_mut_ptr(),
-            std::ptr::null_mut(),
-        ) != 0
-        {
-            return None;
-        }
-        let target = paths[..count as usize].iter().find_map(|path| {
-            let mode = info.get(path.sourceInfo.Anonymous.modeInfoIdx as usize)?;
-            let pos = mode.Anonymous.sourceMode.position;
-            ((pos.x, pos.y) == origin).then_some(path.targetInfo)
-        })?;
-        let header = |kind, size: usize| DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: kind,
-            size: size as u32,
-            adapterId: target.adapterId,
-            id: target.id,
-        };
-        let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
-        color.header = header(
-            DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-            size_of_val(&color),
-        );
-        // advancedColorEnabled
-        if DisplayConfigGetDeviceInfo(&mut color.header) != 0 || color.Anonymous.value & 2 == 0 {
-            return None;
-        }
-        let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
-        white.header = header(
-            DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-            size_of_val(&white),
-        );
-        (DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel >= 1000)
-            .then_some(white.SDRWhiteLevel as f32 / 1000.)
-    }
-}
 
 // scRGB 的 1.0 表示 80 尼特。先还原此显示器的 SDR 白点，再编码为 sRGB。
 // 以 FP16 位模式查表，长截图的每一帧共用同一张表。
@@ -79,7 +28,11 @@ pub(crate) struct HdrCapture {
 
 impl HdrCapture {
     pub fn open(origin: (i32, i32), screen: (u32, u32), crop: [u32; 4]) -> Option<Self> {
-        let white = white_level(origin)?;
+        let target = crate::platform::display::DisplayTarget::at(origin)?;
+        if !target.hdr() {
+            return None;
+        }
+        let white = target.white_level()? as f32 / 1000.;
         Self::new(origin, screen, crop, white)
             .inspect_err(|_e| {
                 debug_log!("HDR 采集不可用，使用常规截图：{_e}");

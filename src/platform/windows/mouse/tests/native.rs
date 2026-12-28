@@ -1,5 +1,19 @@
 use super::*;
 
+#[test]
+fn only_kvm_injected_mouse_is_recognized() {
+    let mut event = MSLLHOOKSTRUCT::default();
+    assert!(accepts_mouse(&event));
+    event.flags = LLMHF_INJECTED;
+    event.dwExtraInfo = unsafe { mouse(MOUSEINPUT::default()).Anonymous.mi.dwExtraInfo };
+    assert!(!accepts_mouse(&event));
+    let tag = unsafe { kvm_mouse(MOUSEINPUT::default()).Anonymous.mi.dwExtraInfo };
+    event.dwExtraInfo = tag as u32 as usize;
+    assert!(accepts_mouse(&event));
+    event.flags |= LLMHF_LOWER_IL_INJECTED;
+    assert!(!accepts_mouse(&event));
+}
+
 fn stroke() -> Stroke {
     Stroke {
         config: Arc::default(),
@@ -31,6 +45,17 @@ fn shake_needs_quick_reversals() {
         assert!(!shake.moved(POINT { x, y: 0 }));
     }
     assert!(shake.moved(POINT { x: 96, y: 0 }));
+}
+
+#[test]
+fn brightness_combines_wheel_steps_in_the_monitor_range() {
+    assert_eq!(brightness_level(25, 0, 100, 3), 55);
+    assert_eq!(brightness_level(255, 0, 255, -2), 203);
+    assert_eq!(brightness_level(25, 0, 100, 0), 25);
+    assert_eq!(brightness_level(37, 20, 80, 1), 43);
+    assert_eq!(brightness_level(2250, 1000, 6000, 1), 2750);
+    assert_eq!(brightness_level(2250, 1000, 6000, i32::MIN), 1000);
+    assert_eq!(brightness_level(5950, 1000, 6000, 1), 6000);
 }
 
 #[test]
@@ -155,13 +180,13 @@ fn own_window_uses_normal_program_rules() {
     assert!(!hwnd.is_null());
     let exe = program(hwnd);
     assert!(!ignores_mouse(hwnd));
-    crate::utils::mark_window(
+    crate::platform::mark_window(
         windows::Win32::Foundation::HWND(hwnd),
-        crate::utils::IGNORE_RESIZE,
+        crate::platform::IGNORE_RESIZE,
     );
-    assert!(!unsafe { GetPropW(hwnd, crate::utils::IGNORE_RESIZE) }.is_null());
+    assert!(!unsafe { GetPropW(hwnd, crate::platform::IGNORE_RESIZE) }.is_null());
     assert!(!ignores_mouse(hwnd));
-    crate::utils::exclude_global_mouse(windows::Win32::Foundation::HWND(hwnd));
+    crate::platform::exclude_global_mouse(windows::Win32::Foundation::HWND(hwnd));
     assert!(ignores_mouse(hwnd));
     unsafe {
         DestroyWindow(hwnd);
@@ -195,10 +220,7 @@ fn sampling_depends_on_distance_not_event_rate() {
     a.move_to((142., 102.));
     assert_eq!(a.points.last(), Some(&(142., 102.)));
     assert!(a.dirty);
-}
 
-#[test]
-fn short_trigger_keeps_the_same_grid() {
     let mut s = stroke();
     Arc::make_mut(&mut s.config).distance = 1;
     s.move_to((101., 100.));
@@ -236,6 +258,28 @@ fn state() -> State {
         timer: 0,
         cancelled: false,
         selecting: false,
+    }
+}
+
+#[test]
+fn local_left_drag_passes_through_without_corner_actions() {
+    for shake in [false, true] {
+        let mut s = state();
+        s.stroke = None;
+        let c = Arc::make_mut(&mut s.config);
+        c.zone_enabled = true;
+        c.zone_shake = shake;
+        c.triggers[4].enabled = true;
+        s.dispatch = Arc::new(|_| panic!("普通拖动不应触发动作"));
+        let pt = POINT { x: 100, y: 100 };
+        assert!(!s.input(WM_LBUTTONDOWN, pt, 0));
+        assert_eq!(s.zones.shake.is_some(), shake);
+        for x in [80, 20, 0, 30, 120] {
+            assert!(!s.input(WM_MOUSEMOVE, POINT { x, y: x }, 0));
+        }
+        assert!(s.zones.corner.is_none());
+        assert!(!s.input(WM_LBUTTONUP, pt, 0));
+        assert!(s.zones.left.is_none() && s.zones.shake.is_none());
     }
 }
 

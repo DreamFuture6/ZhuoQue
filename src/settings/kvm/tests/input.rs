@@ -32,17 +32,76 @@ fn system_keys_use_supported_physical_codes() {
 }
 
 #[test]
+fn remote_shortcuts_match_receiver_bindings_once_per_press() -> Result<()> {
+    use Packet::*;
+    let keys = ["F1", "F3", "Shift+F1", "Ctrl+Alt+K"].map(|s| s.parse().unwrap());
+    let mut held = Held::default();
+    assert_eq!(held.shortcut(0x3b, &keys), None);
+    held.apply(Enter)?;
+    for (scan, mods, i) in [
+        (0x3b, &[][..], 0),
+        (0x3d, &[], 1),
+        (0x3b, &[0x36], 2),
+        (0x25, &[0xe01d, 0x38], 3),
+    ] {
+        for &m in mods {
+            held.handle(Key(m, true), |_| true)?;
+        }
+        assert_eq!(held.shortcut(scan, &keys), Some(keys[i].id()));
+        assert_eq!(held.shortcut(scan, &[]), None);
+        held.shortcuts.push(scan);
+        held.apply(Key(scan, true))?;
+        held.handle(Key(scan, false), |_| unreachable!())?;
+        assert!(held.shortcuts.is_empty());
+        held.handle(Leave, |_| true)?;
+        held.apply(Enter)?;
+    }
+    held.pause(Key(0x3b, true))?;
+    assert_eq!(held.shortcut(0x3b, &keys), None);
+    held.apply(Leave)
+}
+
+#[test]
 fn system_chords_use_one_ordered_path() -> Result<()> {
     use Packet::*;
-    let mut held = Held::default();
-    held.handle(Enter, |_| unreachable!())?;
-    let (tx, rx) = mpsc::sync_channel(1);
+    let (tx, rx) = mpsc::sync_channel(3);
     let route = Route {
-        bar: 2,
+        bar: 0,
         tx,
         live: Arc::default(),
         held: Cell::default(),
     };
+    let first = Move(65535, 320);
+    route.start(first)?;
+    for (vk, code, flags, expected) in [
+        (VK_LWIN, 0x5b, LLKHF_EXTENDED, 0xe05b),
+        (VK_LWIN, 0x5b, LLKHF_EXTENDED | LLKHF_UP, 0xe05b),
+        (VK_LCONTROL, 0x1d, 0, 0x1d),
+        (VK_C, 0x2e, 0, 0x2e),
+        (VK_C, 0x2e, LLKHF_UP, 0x2e),
+        (VK_LCONTROL, 0x1d, LLKHF_UP, 0x1d),
+        (VK_LEFT, 0x4b, LLKHF_EXTENDED, 0xe04b),
+        (VK_LEFT, 0x4b, LLKHF_EXTENDED | LLKHF_UP, 0xe04b),
+    ] {
+        let event = KBDLLHOOKSTRUCT {
+            vkCode: vk.into(),
+            scanCode: code,
+            flags,
+            ..Default::default()
+        };
+        route.handle(&event);
+        if vk == VK_LWIN && flags == LLKHF_EXTENDED {
+            assert_eq!(route.live.pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rx.try_recv()?, Enter);
+            assert_eq!(rx.try_recv()?, first);
+        }
+        assert_eq!(rx.try_recv()?, Key(expected, flags & LLKHF_UP == 0));
+    }
+    assert_eq!(route.held.get(), 0);
+    assert_eq!(route.live.pending.load(Ordering::Relaxed), 2); // 仅 C 和方向键的按下。
+
+    let mut held = Held::default();
+    held.handle(Enter, |_| unreachable!())?;
     for (modifier, key) in [
         (VK_LMENU, VK_TAB),
         (VK_RMENU, VK_TAB),
@@ -82,46 +141,6 @@ fn system_chords_use_one_ordered_path() -> Result<()> {
 }
 
 #[test]
-fn first_win_and_mixed_chords_follow_enter_and_position() -> Result<()> {
-    let (tx, rx) = mpsc::sync_channel(3);
-    let route = Route {
-        bar: 0,
-        tx,
-        live: Arc::default(),
-        held: Cell::default(),
-    };
-    let first = Packet::Move(65535, 320);
-    route.start(first)?;
-    for (vk, code, flags, expected) in [
-        (VK_LWIN, 0x5b, LLKHF_EXTENDED, 0xe05b),
-        (VK_LWIN, 0x5b, LLKHF_EXTENDED | LLKHF_UP, 0xe05b),
-        (VK_LCONTROL, 0x1d, 0, 0x1d),
-        (VK_C, 0x2e, 0, 0x2e),
-        (VK_C, 0x2e, LLKHF_UP, 0x2e),
-        (VK_LCONTROL, 0x1d, LLKHF_UP, 0x1d),
-        (VK_LEFT, 0x4b, LLKHF_EXTENDED, 0xe04b),
-        (VK_LEFT, 0x4b, LLKHF_EXTENDED | LLKHF_UP, 0xe04b),
-    ] {
-        let event = KBDLLHOOKSTRUCT {
-            vkCode: vk.into(),
-            scanCode: code,
-            flags,
-            ..Default::default()
-        };
-        route.handle(&event);
-        if vk == VK_LWIN && flags == LLKHF_EXTENDED {
-            assert_eq!(route.live.pending.load(Ordering::Relaxed), 0);
-            assert_eq!(rx.try_recv()?, Packet::Enter);
-            assert_eq!(rx.try_recv()?, first);
-        }
-        assert_eq!(rx.try_recv()?, Packet::Key(expected, flags & LLKHF_UP == 0));
-    }
-    assert_eq!(route.held.get(), 0);
-    assert_eq!(route.live.pending.load(Ordering::Relaxed), 2); // 仅 C 和方向键的按下。
-    Ok(())
-}
-
-#[test]
 fn shell_switch_releases_keys_without_disconnecting_or_replaying_input() -> Result<()> {
     use Packet::*;
     for vk in [VK_LWIN, VK_LMENU] {
@@ -144,7 +163,7 @@ fn shell_switch_releases_keys_without_disconnecting_or_replaying_input() -> Resu
             released.push(k.wVk);
             true
         })?;
-        assert_eq!(held.heartbeat(3, false), Ping(3));
+        assert_eq!(held.heartbeat(3, false, false), Ping(3));
         assert_eq!(
             released,
             if vk == VK_LMENU {
@@ -177,10 +196,10 @@ fn rejected_input_prevents_stale_clicks_until_reentry() -> Result<()> {
         held.handle(rejected, |_| false)?;
         for p in [Button(0, true), Key(0x1d, true), Move(3, 4), Ping(1)] {
             held.handle(p, |_| unreachable!())?;
-            assert_eq!(held.heartbeat(1, true), Leave);
+            assert_eq!(held.heartbeat(1, true, false), Leave);
         }
         held.handle(Leave, |_| unreachable!())?;
-        assert_eq!(held.heartbeat(1, true), Ping(1));
+        assert_eq!(held.heartbeat(1, true, false), Ping(1));
         held.handle(Enter, |_| unreachable!())?;
         let mut count = 0;
         for p in [Move(1, 2), Button(0, true), Button(0, false)] {
